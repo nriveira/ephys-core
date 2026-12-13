@@ -56,3 +56,30 @@ def test_read_labels(tmp_path):
     f = tmp_path / "l.csv"
     f.write_text("id,t,label\n0,1.0,yes\n1,2.0,\n2,3.0,no\n")
     assert read_labels(f) == {0: "yes", 2: "no"}
+
+
+def test_blind_page_drops_fields(tmp_path):
+    from ephys_core.review import write_review as wr
+    ev = [{"t": 1.0, "start": 0.9, "end": 1.1, "source": "online", "score": 3.0, "state": "still"}]
+    wr(tmp_path, ev, [Panel("p", np.arange(3), np.zeros((1, 1, 3)), ["a"])], title="T", rater=True,
+       fields=["state"], shade=False)
+    js = (tmp_path / "data.js").read_text()
+    payload = json.loads(js[len("window.REVIEW = "):].rstrip().rstrip(";"))
+    assert payload["events"] == [{"t": 1.0, "state": "still", "id": 0}] and payload["rater"] and not payload["shade"]
+    assert "online" not in js
+
+
+def test_kappas_and_agreement(tmp_path):
+    from ephys_core.review import agreement, cohen_kappa, fleiss_kappa, read_ratings
+    assert cohen_kappa(list("yyyn"), list("yyyn")) == 1.0
+    assert cohen_kappa(list("yn"), list("ny")) == pytest.approx(-1.0)
+    # Fleiss' 1971 style check: perfect agreement -> 1
+    assert fleiss_kappa([["y", "y", "y"], ["n", "n", "n"]]) == 1.0
+    (tmp_path / "a.csv").write_text("id,rater,label\n0,nick,yes\n1,nick,no\n2,nick,yes\n3,nick,unsure\n")
+    (tmp_path / "b.csv").write_text("id,label\n0,yes\n1,yes\n2,yes\n")
+    r = read_ratings([tmp_path / "a.csv", tmp_path / "b.csv"])
+    assert set(r) == {"nick", "b"} and r["b"] == {0: "yes", 1: "yes", 2: "yes"}
+    ag = agreement(r, reference="nick")
+    assert ag["pairwise"][0]["n"] == 3 and ag["pairwise"][0]["agree"] == pytest.approx(2 / 3)
+    assert [d["id"] for d in ag["disagreements"]] == [1]
+    assert ag["n_items"] == 4 and ag["n_all_rated"] == 3

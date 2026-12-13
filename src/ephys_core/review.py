@@ -35,7 +35,8 @@ from typing import Iterable, Sequence
 
 import numpy as np
 
-__all__ = ["Panel", "snippets", "write_review", "read_labels", "LABELS"]
+__all__ = ["Panel", "snippets", "write_review", "read_labels", "read_ratings", "agreement", "cohen_kappa",
+           "fleiss_kappa", "LABELS"]
 
 LABELS = {"1": "yes", "2": "no", "3": "unsure"}
 
@@ -118,11 +119,18 @@ def _jsonable(v):
 
 def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], title: str,
                  columns: Sequence[str] | None = None, notes: str = "", key: str | None = None,
-                 labels: dict[str, str] | None = None) -> Path:
+                 labels: dict[str, str] | None = None, rater: bool = False, fields: Sequence[str] | None = None,
+                 shade: bool = True) -> Path:
     """Write ``out_dir/index.html`` + ``out_dir/data.js``. ``columns``: event fields listed in the
     event table (default: ``id``, ``t`` and up to 4 more). ``key`` names the localStorage slot the
     labels live in (default: the title), so two pages never share labels by accident. ``labels``
-    maps the label keys 1-9 to names (default 1 yes, 2 no, 3 unsure). Returns the page path."""
+    maps the label keys 1-9 to names (default 1 yes, 2 no, 3 unsure). Returns the page path.
+
+    For several raters: ``rater=True`` asks each person's name on first open, keeps labels per name,
+    and exports them with a ``rater`` column; ``fields`` keeps only those event fields in the page
+    (``id`` and ``t`` always), so a blind page carries no detector scores or source at all, not even
+    in ``data.js``; ``shade=False`` drops the start/end shading, which would show which detector
+    found the event. Compare the exported files with :func:`read_ratings` and :func:`agreement`."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     n = len(events)
@@ -135,6 +143,8 @@ def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], t
             raise ValueError("every event needs a time 't' (s)")
         d = {k: _jsonable(v) for k, v in e.items()}
         d.setdefault("id", i)
+        if fields is not None:
+            d = {k: v for k, v in d.items() if k in ("id", "t", *fields)}
         evs.append(d)
     if columns is None:
         extra = [k for k in evs[0] if k not in ("id", "t", "start", "end")][:4] if evs else []
@@ -148,12 +158,89 @@ def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], t
                     "highlight": list(p.highlight), "n_tr": int(p.data.shape[1]), "n_s": int(p.data.shape[2]),
                     "b64": b64, "scale": scale})
     payload = {"title": title, "key": key or title, "notes": notes, "columns": list(columns), "events": evs,
-               "panels": pan, "labels": labels or LABELS}
+               "panels": pan, "labels": labels or LABELS, "rater": bool(rater), "shade": bool(shade)}
     (out / "data.js").write_text("window.REVIEW = " + json.dumps(payload, separators=(",", ":")) + ";\n")
     page = _PAGE.replace("__TITLE__", html.escape(title))
     path = out / "index.html"
     path.write_text(page)
     return path
+
+
+def read_ratings(paths: Iterable[str | Path]) -> dict[str, dict[int, str]]:
+    """{rater: {event id: label}} from exported CSVs. The rater is the file's ``rater`` column, else
+    the file name; two files of one rater are merged (the later file wins)."""
+    out: dict[str, dict[int, str]] = {}
+    for path in paths:
+        path = Path(path)
+        with open(path, newline="") as fh:
+            for row in csv.DictReader(fh):
+                if not row.get("label"):
+                    continue
+                who = (row.get("rater") or "").strip() or path.stem
+                out.setdefault(who, {})[int(float(row["id"]))] = row["label"].strip()
+    return out
+
+
+def cohen_kappa(a: Sequence[str], b: Sequence[str]) -> float:
+    """Cohen's kappa of two raters' labels on the same items."""
+    a, b = list(a), list(b)
+    if not a:
+        return float("nan")
+    cats = sorted(set(a) | set(b))
+    po = sum(x == y for x, y in zip(a, b)) / len(a)
+    pe = sum((a.count(c) / len(a)) * (b.count(c) / len(b)) for c in cats)
+    return 1.0 if pe == 1 else (po - pe) / (1 - pe)
+
+
+def fleiss_kappa(table: Sequence[Sequence[str]]) -> float:
+    """Fleiss' kappa; ``table`` holds one row per item with every rater's label (same count per row)."""
+    rows = [list(r) for r in table]
+    if not rows or len(rows[0]) < 2:
+        return float("nan")
+    n = len(rows[0])
+    cats = sorted({x for r in rows for x in r})
+    counts = np.array([[r.count(c) for c in cats] for r in rows], dtype=float)
+    p_i = ((counts ** 2).sum(1) - n) / (n * (n - 1))
+    p_j = counts.sum(0) / counts.sum()
+    pe = float((p_j ** 2).sum())
+    return 1.0 if pe == 1 else (float(p_i.mean()) - pe) / (1 - pe)
+
+
+def agreement(ratings: dict[str, dict[int, str]], reference: str | None = None,
+              binary: dict[str, str] | None = None) -> dict:
+    """Inter-rater agreement. ``ratings`` as from :func:`read_ratings`. ``binary`` maps labels onto
+    fewer classes before comparing (e.g. ``{"unsure": "no"}``); unmapped labels stay as they are.
+
+    Returns ``pairwise`` (Cohen's kappa, percent agreement and n for every pair, on the items both
+    rated), ``fleiss`` (on the items every rater labelled), ``items`` (id -> {rater: label}) and, with
+    a ``reference`` rater, ``disagreements``: the items where any other rater differs from them."""
+    m = (lambda x: binary.get(x, x)) if binary else (lambda x: x)
+    R = {r: {i: m(l) for i, l in d.items()} for r, d in ratings.items()}
+    raters = sorted(R)
+    pairwise = []
+    for x in range(len(raters)):
+        for y in range(x + 1, len(raters)):
+            a, b = R[raters[x]], R[raters[y]]
+            ids = sorted(set(a) & set(b))
+            la, lb = [a[i] for i in ids], [b[i] for i in ids]
+            pairwise.append({"a": raters[x], "b": raters[y], "n": len(ids),
+                             "agree": (sum(p == q for p, q in zip(la, lb)) / len(ids)) if ids else float("nan"),
+                             "kappa": cohen_kappa(la, lb)})
+    items: dict[int, dict[str, str]] = {}
+    for r in raters:
+        for i, l in R[r].items():
+            items.setdefault(i, {})[r] = l
+    full = [i for i in sorted(items) if len(items[i]) == len(raters)]
+    out = {"raters": raters, "n_items": len(items), "n_all_rated": len(full), "pairwise": pairwise,
+           "fleiss": fleiss_kappa([[items[i][r] for r in raters] for i in full]) if len(raters) > 2 else
+           (pairwise[0]["kappa"] if pairwise else float("nan")),
+           "items": items}
+    if reference is not None:
+        out["disagreements"] = [{"id": i, "reference": items[i][reference],
+                                 **{r: items[i].get(r) for r in raters if r != reference}}
+                                for i in sorted(items) if reference in items[i]
+                                and any(l != items[i][reference] for r, l in items[i].items() if r != reference)]
+    return out
 
 
 def read_labels(path: str | Path) -> dict[int, str]:
@@ -190,7 +277,7 @@ main{display:grid;grid-template-columns:minmax(0,1fr) 330px;height:calc(100vh - 
 #notes{color:var(--mut);font-size:12px;padding:0 14px 6px}
 </style></head><body>
 <header><h1 id="ttl"></h1><span id="big"></span><span id="lab"></span><span class="sp"></span>
-<span id="prog"></span>
+<span id="who"></span><span id="prog"></span>
 <select id="filt"></select>
 <button id="prev">←</button><button id="next">→</button>
 <button id="exp">Export CSV</button><label><button id="impb">Import</button><input id="imp" type="file" accept=".csv" hidden></label>
@@ -198,7 +285,14 @@ main{display:grid;grid-template-columns:minmax(0,1fr) 330px;height:calc(100vh - 
 <main><div id="plots"><div id="notes"></div></div><div id="side"><div id="info"></div><div id="list"></div></div></main>
 <script src="data.js"></script>
 <script>
-const R = window.REVIEW, EV = R.events, LK = 'review:' + R.key;
+const R = window.REVIEW, EV = R.events;
+let RATER = '';
+if (R.rater) {
+  RATER = localStorage.getItem('review:' + R.key + ':rater') || '';
+  while (!RATER) RATER = (prompt('Your name or initials (your labels are saved under it):') || '').trim().replace(/[^A-Za-z0-9._ -]+/g, '');
+  localStorage.setItem('review:' + R.key + ':rater', RATER);
+}
+const LK = 'review:' + R.key + (RATER ? ':' + RATER : '');
 document.title = R.title; document.getElementById('ttl').textContent = R.title;
 document.getElementById('notes').textContent = R.notes || '';
 let labels = JSON.parse(localStorage.getItem(LK) || '{}'), cur = 0, gain = 1, sortKey = null, sortDir = 1;
@@ -225,7 +319,7 @@ function draw() {
     const L = p.kind === 'stack' ? 90 : 60, Rm = 8, T = 6, B = 16, t = p.t_ms, t0 = t[0], t1 = t[t.length-1];
     const X = v => L + (v - t0) / (t1 - t0) * (W - L - Rm);
     // event extent + zero line
-    if (e.start != null && e.end != null) { g.fillStyle = acc + '22'; const a = X((e.start - e.t) * 1000), b = X((e.end - e.t) * 1000); g.fillRect(Math.max(a, L), T, Math.min(b, W - Rm) - Math.max(a, L), H - T - B); }
+    if (R.shade && e.start != null && e.end != null) { g.fillStyle = acc + '22'; const a = X((e.start - e.t) * 1000), b = X((e.end - e.t) * 1000); g.fillRect(Math.max(a, L), T, Math.min(b, W - Rm) - Math.max(a, L), H - T - B); }
     g.strokeStyle = line; g.beginPath(); g.moveTo(X(0), T); g.lineTo(X(0), H - B); g.stroke();
     g.fillStyle = mut; g.font = '10px system-ui'; g.textAlign = 'center';
     const span = t1 - t0, step = [1,2,5,10,20,50,100,200,500,1000,2000,5000].find(s => span / s <= 8) || 10000;
@@ -295,19 +389,48 @@ document.addEventListener('keydown', ev => {
   else return; ev.preventDefault();
 });
 document.getElementById('prev').onclick = () => move(-1); document.getElementById('next').onclick = () => move(1);
-document.getElementById('exp').onclick = () => {
+function csvText() {
   const cols = Object.keys(EV[0]).filter(k => EV.every(e => e[k] === null || typeof e[k] !== 'object'));
   const q = v => { v = v ?? ''; v = String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
-  const rows = [[...cols, 'label'].join(',')].concat(EV.map(e => [...cols.map(c => q(e[c])), labels[e.id] || ''].join(',')));
-  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([rows.join('\n') + '\n'], {type: 'text/csv'}));
-  a.download = R.key.replace(/[^A-Za-z0-9._-]+/g, '_') + '_labels.csv'; a.click();
+  const rows = [[...cols, 'rater', 'label'].join(',')].concat(EV.map(e => [...cols.map(c => q(e[c])), q(RATER), labels[e.id] || ''].join(',')));
+  return rows.join('\n') + '\n';
+}
+const fileName = () => (R.key + (RATER ? '_' + RATER : '')).replace(/[^A-Za-z0-9._-]+/g, '_') + '_labels.csv';
+// Export: a save dialog where the browser has one (Chrome, Edge), else a download; the CSV is also
+// shown in a box to copy, so labels can always leave the page even when downloads are blocked
+document.getElementById('exp').onclick = async () => {
+  const txt = csvText(), n = Object.keys(labels).length;
+  let how = '';
+  try {
+    if (window.showSaveFilePicker) {
+      const h = await showSaveFilePicker({suggestedName: fileName(), types: [{description: 'CSV', accept: {'text/csv': ['.csv']}}]});
+      const w = await h.createWritable(); await w.write(txt); await w.close(); how = `saved as ${h.name}`;
+    } else {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([txt], {type: 'text/csv'}));
+      a.download = fileName(); document.body.appendChild(a); a.click(); a.remove(); how = `downloaded as ${fileName()} (see your browser's Downloads list)`;
+    }
+  } catch (err) { if (err && err.name === 'AbortError') return; how = 'the browser blocked the file: copy the text below instead'; }
+  showCsv(txt, `${n} labels ${how}.`);
 };
+function showCsv(txt, msg) {
+  let box = document.getElementById('csvbox');
+  if (!box) { box = document.createElement('div'); box.id = 'csvbox';
+    box.style.cssText = 'position:fixed;right:16px;bottom:16px;width:420px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;z-index:9;box-shadow:0 4px 18px #0003';
+    box.innerHTML = '<div id="csvmsg" style="margin-bottom:6px"></div><textarea id="csvta" readonly style="width:100%;height:140px;font:11px ui-monospace,monospace;background:transparent;color:inherit"></textarea><div style="margin-top:6px;display:flex;gap:8px"><button id="csvcopy">Copy</button><button id="csvclose">Close</button></div>';
+    document.body.appendChild(box);
+    document.getElementById('csvclose').onclick = () => box.remove();
+    document.getElementById('csvcopy').onclick = async () => { const ta = document.getElementById('csvta'); ta.select(); try { await navigator.clipboard.writeText(ta.value); } catch (e) { document.execCommand('copy'); } document.getElementById('csvmsg').textContent = 'Copied: paste it into a .csv file or an email.'; };
+  }
+  document.getElementById('csvmsg').textContent = msg; document.getElementById('csvta').value = txt;
+}
 document.getElementById('impb').onclick = () => document.getElementById('imp').click();
 document.getElementById('imp').onchange = async ev => {
   const txt = await ev.target.files[0].text(), lines = txt.trim().split(/\r?\n/), head = lines[0].split(','), ii = head.indexOf('id'), li = head.indexOf('label');
   if (ii < 0 || li < 0) { alert('CSV needs id and label columns'); return; }
   let n = 0; lines.slice(1).forEach(l => { const c = l.split(','), lab = (c[li] || '').trim(); if (lab) { labels[c[ii]] = lab; n++; } }); save(); draw(); alert(n + ' labels imported');
 };
+if (R.rater) { const w = document.getElementById('who'); w.innerHTML = `rater <b>${RATER}</b> <button id="chg">change</button>`;
+  document.getElementById('chg').onclick = () => { localStorage.removeItem('review:' + R.key + ':rater'); location.reload(); }; }
 window.addEventListener('resize', draw);
 draw();
 </script></body></html>
