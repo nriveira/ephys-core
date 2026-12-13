@@ -120,7 +120,8 @@ def _jsonable(v):
 def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], title: str,
                  columns: Sequence[str] | None = None, notes: str = "", key: str | None = None,
                  labels: dict[str, str] | None = None, rater: bool = False, fields: Sequence[str] | None = None,
-                 shade: bool = True, outline: tuple[str, str] | None = None) -> Path:
+                 shade: bool = True, outline: tuple[str, str] | None = None,
+                 markers: Sequence[tuple[str, str, str]] = (), legend: Sequence[tuple[str, str]] = ()) -> Path:
     """Write ``out_dir/index.html`` + ``out_dir/data.js``. ``columns``: event fields listed in the
     event table (default: ``id``, ``t`` and up to 4 more). ``key`` names the localStorage slot the
     labels live in (default: the title), so two pages never share labels by accident. ``labels``
@@ -131,7 +132,9 @@ def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], t
     (``id`` and ``t`` always), so a blind page carries no detector scores or source at all, not even
     in ``data.js``; ``shade=False`` drops the start/end shading, which would show which detector
     found the event. ``outline=("start2", "end2")`` draws a second extent (another definition of
-    the event's start and end, from those two event fields) as a dashed box. Compare the exported files with :func:`read_ratings` and :func:`agreement`."""
+    the event's start and end, from those two event fields) as a dashed box. ``markers`` are
+    ``(field, colour, name)``: a vertical line on every panel at that event field's time (s), where
+    the event has it. ``legend`` is ``(colour, text)`` pairs shown above the panels. Compare the exported files with :func:`read_ratings` and :func:`agreement`."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     n = len(events)
@@ -160,7 +163,8 @@ def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], t
                     "b64": b64, "scale": scale})
     payload = {"title": title, "key": key or title, "notes": notes, "columns": list(columns), "events": evs,
                "panels": pan, "labels": labels or LABELS, "rater": bool(rater), "shade": bool(shade),
-               "outline": list(outline) if outline else None}
+               "outline": list(outline) if outline else None,
+               "markers": [list(m) for m in markers], "legend": [list(x) for x in legend]}
     (out / "data.js").write_text("window.REVIEW = " + json.dumps(payload, separators=(",", ":")) + ";\n")
     page = _PAGE.replace("__TITLE__", html.escape(title))
     path = out / "index.html"
@@ -297,6 +301,9 @@ if (R.rater) {
 const LK = 'review:' + R.key + (RATER ? ':' + RATER : '');
 document.title = R.title; document.getElementById('ttl').textContent = R.title;
 document.getElementById('notes').textContent = R.notes || '';
+if ((R.legend || []).length) { const lg = document.createElement('div'); lg.style.cssText = 'padding:0 14px 6px;font-size:12px;display:flex;gap:14px;flex-wrap:wrap';
+  lg.innerHTML = R.legend.map(([c, t]) => `<span><span style="display:inline-block;width:14px;height:10px;margin-right:5px;vertical-align:-1px;${c.startsWith('box:') ? 'border:1.5px dashed ' + c.slice(4) : c.startsWith('fill:') ? 'background:' + c.slice(5) : 'border-left:2px solid ' + c}"></span>${t}</span>`).join('');
+  document.getElementById('notes').after(lg); }
 let labels = JSON.parse(localStorage.getItem(LK) || '{}'), cur = 0, gain = 1, sortKey = null, sortDir = 1;
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 // decode panels
@@ -324,6 +331,8 @@ function draw() {
     if (R.shade && e.start != null && e.end != null) { g.fillStyle = acc + '22'; const a = X((e.start - e.t) * 1000), b = X((e.end - e.t) * 1000); g.fillRect(Math.max(a, L), T, Math.min(b, W - Rm) - Math.max(a, L), H - T - B); }
     if (R.outline && e[R.outline[0]] != null && e[R.outline[1]] != null) { const a = X((e[R.outline[0]] - e.t) * 1000), b = X((e[R.outline[1]] - e.t) * 1000);
       g.save(); g.setLineDash([5, 3]); g.strokeStyle = '#d9822b'; g.lineWidth = 1.5; g.strokeRect(Math.max(a, L), T + 1, Math.min(b, W - Rm) - Math.max(a, L), H - T - B - 2); g.restore(); }
+    for (const [f, col] of (R.markers || [])) { if (e[f] == null) continue; const xm = X((e[f] - e.t) * 1000); if (xm < L || xm > W - Rm) continue;
+      g.save(); g.strokeStyle = col; g.lineWidth = 1.5; g.beginPath(); g.moveTo(xm, T); g.lineTo(xm, H - B); g.stroke(); g.restore(); }
     g.strokeStyle = line; g.beginPath(); g.moveTo(X(0), T); g.lineTo(X(0), H - B); g.stroke();
     g.fillStyle = mut; g.font = '10px system-ui'; g.textAlign = 'center';
     const span = t1 - t0, step = [1,2,5,10,20,50,100,200,500,1000,2000,5000].find(s => span / s <= 8) || 10000;
