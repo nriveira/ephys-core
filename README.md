@@ -63,7 +63,7 @@ Use `paths.is_available()` to skip work that needs it.
 | `analysis` | filters (`bandpass`, `remove_line`, `envelope`), spectra, multitaper spectrogram, the `@analysis` registry |
 | `signal` | `ripple_band`, `smooth`, `robust_z`, `fill_gap`, `decimate_session` (merged from `swr_analysis`) |
 | `csd` | current source density and the layer estimate |
-| `laminar` | "where am I": band-power, theta amplitude/phase, SWR ripple power, sharp-wave and MUA depth profiles; per-channel AUC against labelled events; per-column CSD for staggered (Poly2) probes; `locate_layers` combines the evidence into a pyramidale depth |
+| `laminar` | "where am I": band-power, theta amplitude/phase, SWR ripple power, sharp-wave and MUA depth profiles; per-channel AUC against labelled events; per-column CSD for staggered (Poly2) probes; `locate_layers` combines the evidence into a pyramidale depth; `fastica` (numpy) splits laminar LFP into pathway-specific generators |
 | `swr` | `swr_nss` (standard offline ripple detector) and `swr_laminar` |
 | `detect` | detector registry, theta, immobility, online-detection pulses, `compare` |
 | `dentate`, `stim`, `phase`, `features`, `triggered`, `sections` | dentate spikes, stimulus artefacts, theta phase, per-event features, triggered averages, recording sections |

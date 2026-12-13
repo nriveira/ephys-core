@@ -77,3 +77,20 @@ def test_threshold_crossings_counts_spikes():
     mad = lam.noise_mad(hp)
     n = lam.threshold_crossings(hp, mad, 6).sum(1)
     assert n[0] == 3 and n[1] == 0
+
+
+def test_fastica_recovers_laminar_generators():
+    rng = np.random.default_rng(0)
+    T = 30000
+    depth = np.arange(24) * 25.0
+    maps = np.stack([np.exp(-((depth - 450) / 60) ** 2),          # a local generator
+                     np.clip((depth - 300) / 275, 0, 1),            # a ramp (sharp-wave-like)
+                     np.ones_like(depth)], 1)                      # volume conduction / reference
+    S = np.vstack([rng.laplace(size=T), np.sign(np.sin(np.arange(T) / 50.0)) * rng.random(T), rng.standard_t(3, T)])
+    X = maps @ S + 0.01 * rng.normal(size=(24, T))
+    r = lam.fastica(X, 3)
+    assert r["mixing"].shape == (24, 3) and r["explained"] > 0.99
+    c = np.abs(np.corrcoef(np.vstack([r["sources"], S]))[:3, 3:])
+    assert np.all(c.max(1) > 0.98)
+    assert np.allclose(r["mixing"] @ r["sources"], X - r["mean"][:, None], atol=0.05)
+    assert np.allclose(np.abs(r["mixing"]).max(0), 1.0)
