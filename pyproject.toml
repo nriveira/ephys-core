@@ -14,6 +14,7 @@ dependencies = [
 plots = ["matplotlib>=3.7"]                      # report.figure() saves matplotlib figures
 viewer = []                                      # stdlib only; the extra exists so repos can say they need it
 sorting = ["spikeinterface>=0.101", "mountainsort5>=0.5"]
+ekl = ["ripple_detection>=1.7"]                  # Kay / Karlsson / Roumis ripple detectors (ephys_core.ekl)
 
 [project.scripts]
 ephys-paths = "ephys_core.paths:main"

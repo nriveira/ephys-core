@@ -100,3 +100,19 @@ def test_mean_power_bounds_finds_burst_edges():
     assert 1.95 < e["start"] < 2.015 and 2.035 < e["end"] < 2.1 and e["duration"] == pytest.approx(e["end"] - e["start"])
     (q,) = mean_power_bounds(band, t, [(0.5, 0.6)], fs=fs, reference=1e9)    # never above: no bounds
     assert q["start"] is None and q["end"] is None
+
+
+def test_ekl_detect_finds_a_burst():
+    pytest.importorskip("ripple_detection")
+    from ephys_core.ekl import ekl_detect
+    fs = 1500.0
+    t = np.arange(0, 20, 1 / fs)
+    rng = np.random.default_rng(2)
+    X = rng.normal(0, 1, (3, t.size))
+    m = (t > 10.0) & (t < 10.06)
+    X[:, m] += 8 * np.sin(2 * np.pi * 190 * t[m])
+    for meth in ("Kay", "Karlsson"):
+        ev = ekl_detect(t, X, fs, meth)
+        assert any(e["start"] < 10.03 < e["end"] for e in ev), meth
+    sp = np.where(t > 9, 20.0, 0.0)                  # running during the burst: gated out
+    assert not any(e["start"] < 10.03 < e["end"] for e in ekl_detect(t, X, fs, "Kay", speed=sp))
