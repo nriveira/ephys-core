@@ -332,3 +332,58 @@ def trough_align(band: np.ndarray, t: np.ndarray, times, search_s: float, fs: fl
         lo = max(i - h, 0)
         out[k] = t[lo + int(np.argmin(band[lo:i + h + 1]))]
     return out
+
+
+# ---------------------------------------------------------------------------
+# independent components of laminar LFP (pathway-specific generators)
+# ---------------------------------------------------------------------------
+
+
+def fastica(X: np.ndarray, n_components: int, max_iter: int = 1000, tol: float = 1e-6, seed: int = 0) -> dict:
+    """Symmetric FastICA (logcosh contrast) of X (n_channels, n_samples), numpy only.
+
+    Returns {"mixing": A (n_channels, k), "unmixing": W (k, n_channels), "sources": S (k, n_samples),
+    "mean": per-channel mean, "explained": fraction of variance kept by the PCA step, "n_iter": ...}
+    with X - mean ≈ A @ S. Each component is scaled so its spatial map (column of A) peaks at +1 at
+    its largest-magnitude channel; S is then in the units of X at that channel. This is the
+    "spatial ICA" used to split laminar LFP into pathway-specific generators (each input pathway
+    has a fixed voltage profile across depth, its activation varies in time)."""
+    X = np.asarray(X, float)
+    mu = X.mean(1, keepdims=True)
+    Xc = X - mu
+    C = Xc @ Xc.T / Xc.shape[1]
+    ev, E = np.linalg.eigh(C)
+    order = np.argsort(ev)[::-1]
+    ev, E = ev[order], E[:, order]
+    k = int(n_components)
+    K = (E[:, :k] / np.sqrt(ev[:k])).T                       # whitening (k, n_ch)
+    Z = K @ Xc
+    rng = np.random.default_rng(seed)
+    W = np.linalg.qr(rng.normal(size=(k, k)))[0]
+
+    def sym(W):
+        s, u = np.linalg.eigh(W @ W.T)
+        return u @ np.diag(1 / np.sqrt(s)) @ u.T @ W
+
+    W = sym(W)
+    for it in range(max_iter):
+        G = np.tanh(W @ Z)
+        W1 = sym(G @ Z.T / Z.shape[1] - np.diag((1 - G ** 2).mean(1)) @ W)
+        lim = np.max(np.abs(np.abs(np.einsum("ij,ij->i", W1, W)) - 1))
+        W = W1
+        if lim < tol:
+            break
+    U = W @ K                                                # unmixing (k, n_ch)
+    A = np.linalg.pinv(U)                                    # mixing (n_ch, k)
+    S = U @ Xc
+    for j in range(k):                                       # scale: map peaks at +1
+        i = int(np.argmax(np.abs(A[:, j])))
+        s = A[i, j]
+        A[:, j] /= s; S[j] *= s; U[j] *= s
+    return {"mixing": A, "unmixing": U, "sources": S, "mean": mu[:, 0],
+            "explained": float(ev[:k].sum() / ev.sum()), "n_iter": it + 1}
+
+
+def component_variance(A: np.ndarray, S: np.ndarray) -> np.ndarray:
+    """Variance each component contributes to the data (summed over channels)."""
+    return (A ** 2).sum(0) * S.var(1)
