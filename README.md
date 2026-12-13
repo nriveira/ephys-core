@@ -68,6 +68,7 @@ Use `paths.is_available()` to skip work that needs it.
 | `dentate`, `stim`, `phase`, `features`, `triggered`, `sections` | dentate spikes, stimulus artefacts, theta phase, per-event features, triggered averages, recording sections |
 | `spikes`, `sorting` | threshold spike detection; MountainSort5 sorting (needs the `sorting` extra) |
 | `tracking` | animal position from behaviour video: `Track` (per-frame x, y, quality, synced times; speed, heading, CSV), `CentroidTracker` (background subtraction, largest blob in an arena ROI), `load_dlc_csv`; any tracker returning a `Track` plugs in |
+| `review` | hand verification of detected events: `snippets` + `write_review` give a no-server page to step through candidates (laminar stacks, traces, fields) and label them 1 yes / 2 no / 3 unsure, exported as CSV |
 | `report` | `Report`: a self-contained `index.html` that steps through a run's figures, tables and parameters |
 | `viewer` | the browser viewer (`ephys-viewer`, `ephys-viewer --demo`) |
 

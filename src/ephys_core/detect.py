@@ -497,6 +497,15 @@ def _own_channel(ts: TimeSeries, stream: str | None, index_1based: int | None) -
     """Name, in the loaded stream, of channel ``index_1based`` of ``stream`` (same headstage input)."""
     from .io import input_from_name
     names = (ts.recording_meta.get("stream_channels") or {}).get(stream or "", [])
+    if index_1based and not names and stream not in (None, "", ts.stream):
+        # a sibling Record Node's stream whose channel names were not loaded (GLANCE splitter branch):
+        # its channels are in headstage-input order unless a Channel Map sits on that branch
+        chain = ts.recording_meta.get("signal_chain") or []
+        if not any(p.get("name") == "Channel Map" and not p.get("on_path") for p in chain):
+            for nm, info in zip(ts.names, ts.channel_info or []):
+                if info.get("kind") == "headstage" and info.get("input") == index_1based:
+                    return nm
+        return None
     if not index_1based or not 1 <= index_1based <= len(names):
         return None
     name = names[index_1based - 1]
@@ -571,7 +580,8 @@ def online_detections(ts: TimeSeries, merge_ms: float = 0.0) -> dict[str, dict]:
         source = str(line.get("source") or "")
         params = dict((procs.get(source) or {}).get(line.get("stream") or "", {}))
         try:
-            idx = int(float(params.get("Ripple_Input", "")))
+            # the parameter is "Ripple_Input" in older Ripple Detector builds, "ripple_input" in newer ones
+            idx = int(float(next((v for k, v in params.items() if k.lower() == "ripple_input"), "")))
         except ValueError:
             idx = None
         channel = _own_channel(ts, line.get("stream"), idx) or (ts.headstage_channels() or ts.names)[0]

@@ -10,7 +10,7 @@ re-exported, so the module name stays usable).
 """
 
 from . import analysis  # noqa: F401  (submodule; keep the name bound to the module)
-from . import channels, csd, detect, features, paths, probe, signal, spikes, tracking  # noqa: F401
+from . import channels, csd, detect, features, paths, probe, review, signal, spikes, tracking  # noqa: F401
 from .analysis import REGISTRY, Param, Result, Trace
 from .io import TimeSeries, load, load_csv, load_npy, load_npz, load_openephys, synthetic
 from .paths import DataRootNotFound, data, data_root

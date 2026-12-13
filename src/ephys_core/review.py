@@ -1,0 +1,314 @@
+"""Hand-verification pages: step through candidate events and label each one by keyboard.
+
+A detector's candidates are only as good as someone's look at them. ``write_review`` writes a
+self-contained folder (``index.html`` + ``data.js``, no server, opens from disk) that shows, for
+every event, any number of *panels* of traces cut around it, the event's fields, and a list of all
+events with their labels. Labels are kept in the browser (``localStorage``) and exported / imported
+as CSV, so a labelled set is a small file next to the candidates.
+
+    from ephys_core.review import Panel, snippets, write_review
+
+    t_ms, lam = snippets(t, X, times, pre_s=0.15, post_s=0.15)         # (n_events, n_channels, n)
+    panels = [Panel("laminar LFP", t_ms, lam, names, kind="stack"),
+              Panel("ripple band", t_ms, rip[:, None], ["A_CH8"])]
+    write_review(out_dir, events, panels, title="U1 20261208 SWR candidates")
+
+Each event is a dict with ``t`` (s, the panels' 0); ``start`` / ``end`` (s) shade its extent, and
+every other scalar field is shown in the info box and can be listed as a column. Keys in the page:
+← / → (j / k) previous / next, 1 = yes, 2 = no, 3 = unsure, 0 = clear (each label advances),
++ / − trace gain, u = jump to the next unlabelled event.
+
+Panel kinds: ``stack`` draws the traces one above the other with one gain (a laminar profile),
+``lines`` overlays them on one autoscaled axis, ``rows`` gives each trace its own autoscaled row.
+Data travel as int16 with one scale per (event, trace), so a large artefact on one event does not
+flatten every other one.
+"""
+from __future__ import annotations
+
+import base64
+import csv
+import html
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable, Sequence
+
+import numpy as np
+
+__all__ = ["Panel", "snippets", "write_review", "read_labels", "LABELS"]
+
+LABELS = {"1": "yes", "2": "no", "3": "unsure"}
+
+
+@dataclass
+class Panel:
+    title: str
+    t_ms: np.ndarray                     # (n,) time of each sample relative to the event, ms
+    data: np.ndarray                     # (n_events, n_traces, n)
+    labels: Sequence[str]
+    kind: str = "rows"                   # "stack" | "lines" | "rows"
+    colors: Sequence[str] | None = None
+    units: str = ""
+    height: int = 160                    # px
+    hlines: dict[str, float] = field(default_factory=dict)   # label -> y value drawn dashed (thresholds)
+    highlight: Sequence[str] = ()        # stack: trace labels drawn bold
+
+    def __post_init__(self) -> None:
+        self.t_ms = np.asarray(self.t_ms, dtype=float)
+        self.data = np.asarray(self.data, dtype=float)
+        if self.data.ndim == 2:
+            self.data = self.data[:, None, :]
+        if self.data.shape[1] != len(self.labels) or self.data.shape[2] != self.t_ms.size:
+            raise ValueError(f"panel {self.title!r}: data {self.data.shape} does not match "
+                             f"{len(self.labels)} labels x {self.t_ms.size} samples")
+        if self.kind not in ("stack", "lines", "rows"):
+            raise ValueError(f"panel kind must be stack, lines or rows, not {self.kind!r}")
+
+
+def snippets(t: np.ndarray, X: np.ndarray, times: Iterable[float], pre_s: float, post_s: float,
+             fs: float | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """(t_ms, S): windows of ``X`` (n_channels x n, or n) around each time on the grid of ``t``.
+
+    S is (n_events, n_channels, n_samples); samples outside the recording are NaN (drawn as gaps).
+    The grid is the nominal rate ``fs`` (default: from the median step of ``t``), so every window has
+    the same length even where ``t`` has small irregularities; each window starts at the sample
+    nearest to ``time - pre_s``."""
+    t = np.asarray(t, dtype=float)
+    X = np.asarray(X)
+    if X.ndim == 1:
+        X = X[None, :]
+    fs = float(fs) if fs else 1.0 / float(np.median(np.diff(t)))
+    n_pre, n_post = int(round(pre_s * fs)), int(round(post_s * fs))
+    n = n_pre + n_post + 1
+    times = np.asarray(list(times), dtype=float)
+    S = np.full((times.size, X.shape[0], n), np.nan, dtype=np.float32)
+    centre = np.searchsorted(t, times)
+    centre = np.clip(centre, 0, t.size - 1)
+    prev = np.clip(centre - 1, 0, t.size - 1)
+    centre = np.where(np.abs(t[prev] - times) < np.abs(t[centre] - times), prev, centre)
+    for k, c in enumerate(centre):
+        a, b = c - n_pre, c + n_post + 1
+        lo, hi = max(a, 0), min(b, t.size)
+        if hi > lo:
+            S[k, :, lo - a:hi - a] = X[:, lo:hi]
+    return (np.arange(n) - n_pre) / fs * 1000.0, S
+
+
+def _encode(data: np.ndarray) -> tuple[str, list]:
+    """int16 base64 + one float scale per (event, trace); NaN -> -32768."""
+    d = np.asarray(data, dtype=float)
+    finite = np.isfinite(d)
+    scale = np.nanmax(np.where(finite, np.abs(d), 0.0), axis=2)
+    scale = np.where(scale > 0, scale, 1.0)
+    q = np.where(finite, np.round(d / scale[..., None] * 32767.0), -32768).astype("<i2")
+    return base64.b64encode(q.tobytes()).decode("ascii"), np.round(scale / 32767.0, 9).tolist()
+
+
+def _jsonable(v):
+    if isinstance(v, (np.floating, float)):
+        return None if not np.isfinite(v) else round(float(v), 6)
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    if isinstance(v, (np.bool_,)):
+        return bool(v)
+    if isinstance(v, (list, tuple)):
+        return [_jsonable(x) for x in v]
+    return v
+
+
+def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], title: str,
+                 columns: Sequence[str] | None = None, notes: str = "", key: str | None = None,
+                 labels: dict[str, str] | None = None) -> Path:
+    """Write ``out_dir/index.html`` + ``out_dir/data.js``. ``columns``: event fields listed in the
+    event table (default: ``id``, ``t`` and up to 4 more). ``key`` names the localStorage slot the
+    labels live in (default: the title), so two pages never share labels by accident. ``labels``
+    maps the label keys 1-9 to names (default 1 yes, 2 no, 3 unsure). Returns the page path."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    n = len(events)
+    for p in panels:
+        if p.data.shape[0] != n:
+            raise ValueError(f"panel {p.title!r} has {p.data.shape[0]} events, expected {n}")
+    evs = []
+    for i, e in enumerate(events):
+        if "t" not in e:
+            raise ValueError("every event needs a time 't' (s)")
+        d = {k: _jsonable(v) for k, v in e.items()}
+        d.setdefault("id", i)
+        evs.append(d)
+    if columns is None:
+        extra = [k for k in evs[0] if k not in ("id", "t", "start", "end")][:4] if evs else []
+        columns = ["id", "t", *extra]
+    pan = []
+    for p in panels:
+        b64, scale = _encode(p.data)
+        pan.append({"title": p.title, "t_ms": np.round(p.t_ms, 4).tolist(), "labels": list(p.labels),
+                    "kind": p.kind, "colors": list(p.colors) if p.colors else None, "units": p.units,
+                    "height": int(p.height), "hlines": {k: float(v) for k, v in p.hlines.items()},
+                    "highlight": list(p.highlight), "n_tr": int(p.data.shape[1]), "n_s": int(p.data.shape[2]),
+                    "b64": b64, "scale": scale})
+    payload = {"title": title, "key": key or title, "notes": notes, "columns": list(columns), "events": evs,
+               "panels": pan, "labels": labels or LABELS}
+    (out / "data.js").write_text("window.REVIEW = " + json.dumps(payload, separators=(",", ":")) + ";\n")
+    page = _PAGE.replace("__TITLE__", html.escape(title))
+    path = out / "index.html"
+    path.write_text(page)
+    return path
+
+
+def read_labels(path: str | Path) -> dict[int, str]:
+    """{event id: label} from a CSV the page exported (columns ``id`` and ``label``)."""
+    out = {}
+    with open(path, newline="") as fh:
+        for row in csv.DictReader(fh):
+            if row.get("label"):
+                out[int(float(row["id"]))] = row["label"]
+    return out
+
+
+_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>__TITLE__</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{--bg:#fbfbfa;--fg:#1d1d1b;--mut:#6b6b66;--line:#e3e2de;--acc:#2f6fb0;--yes:#2e7d4f;--no:#b23b3b;--uns:#b7811f}
+@media (prefers-color-scheme:dark){:root{--bg:#1b1b1a;--fg:#ecebe7;--mut:#9a9993;--line:#353431;--acc:#7fb0e0;--yes:#62b886;--no:#e07a7a;--uns:#ddb15a}}
+*{box-sizing:border-box}body{margin:0;font:13px/1.4 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+header{display:flex;gap:16px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+header h1{font-size:15px;margin:0;font-weight:600}header .sp{flex:1}
+button,select,input{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:6px;padding:3px 8px;cursor:pointer}
+button:hover{border-color:var(--acc)}
+main{display:grid;grid-template-columns:minmax(0,1fr) 330px;height:calc(100vh - 46px)}
+#plots{overflow:auto;padding:8px 14px}#side{border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.ptitle{font-size:12px;color:var(--mut);margin:6px 0 2px}canvas{display:block;width:100%}
+#info{padding:8px 12px;border-bottom:1px solid var(--line);font-size:12px;max-height:40vh;overflow:auto}
+#info table{border-collapse:collapse;width:100%}#info td{padding:1px 4px;border-bottom:1px solid var(--line)}#info td:first-child{color:var(--mut)}
+#list{overflow:auto;flex:1;font-size:12px}#list table{border-collapse:collapse;width:100%}
+#list th{position:sticky;top:0;background:var(--bg);text-align:left;cursor:pointer;border-bottom:1px solid var(--line);padding:3px 4px;font-weight:600}
+#list td{padding:2px 4px;border-bottom:1px solid var(--line);white-space:nowrap}#list tr.cur td{background:color-mix(in srgb,var(--acc) 18%,transparent)}
+#list tr{cursor:pointer}.lab-yes{color:var(--yes);font-weight:600}.lab-no{color:var(--no);font-weight:600}.lab-unsure{color:var(--uns);font-weight:600}
+#big{font-size:22px;font-weight:600}#prog{color:var(--mut)}kbd{border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11px}
+#notes{color:var(--mut);font-size:12px;padding:0 14px 6px}
+</style></head><body>
+<header><h1 id="ttl"></h1><span id="big"></span><span id="lab"></span><span class="sp"></span>
+<span id="prog"></span>
+<select id="filt"></select>
+<button id="prev">←</button><button id="next">→</button>
+<button id="exp">Export CSV</button><label><button id="impb">Import</button><input id="imp" type="file" accept=".csv" hidden></label>
+<span style="color:var(--mut)"><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> label · <kbd>0</kbd> clear · <kbd>u</kbd> next unlabelled · <kbd>+</kbd><kbd>−</kbd> gain</span></header>
+<main><div id="plots"><div id="notes"></div></div><div id="side"><div id="info"></div><div id="list"></div></div></main>
+<script src="data.js"></script>
+<script>
+const R = window.REVIEW, EV = R.events, LK = 'review:' + R.key;
+document.title = R.title; document.getElementById('ttl').textContent = R.title;
+document.getElementById('notes').textContent = R.notes || '';
+let labels = JSON.parse(localStorage.getItem(LK) || '{}'), cur = 0, gain = 1, sortKey = null, sortDir = 1;
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+// decode panels
+for (const p of R.panels) {
+  const bin = atob(p.b64), buf = new Int16Array(bin.length / 2);
+  for (let i = 0; i < buf.length; i++) { const lo = bin.charCodeAt(2*i), hi = bin.charCodeAt(2*i+1); let v = lo | (hi << 8); if (v >= 32768) v -= 65536; buf[i] = v; }
+  p.q = buf; delete p.b64;
+}
+function trace(p, e, j) {
+  const n = p.n_s, off = (e * p.n_tr + j) * n, s = p.scale[e][j], out = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const v = p.q[off + i]; out[i] = v === -32768 ? NaN : v * s; }
+  return out;
+}
+const PAL = ['#2f6fb0','#c0612b','#2e7d4f','#8a4fb0','#b23b3b','#6b6b66','#b7811f','#1f8a8a'];
+const canv = R.panels.map(p => { const d = document.createElement('div'); d.innerHTML = `<div class="ptitle">${p.title}${p.units ? ' (' + p.units + ')' : ''}</div>`; const c = document.createElement('canvas'); d.appendChild(c); document.getElementById('plots').appendChild(d); return c; });
+function draw() {
+  const e = EV[cur], fg = css('--fg'), mut = css('--mut'), line = css('--line'), acc = css('--acc');
+  R.panels.forEach((p, pi) => {
+    const c = canv[pi], W = c.clientWidth, H = p.height, dpr = window.devicePixelRatio || 1;
+    c.width = W * dpr; c.height = H * dpr; c.style.height = H + 'px';
+    const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+    const L = p.kind === 'stack' ? 90 : 60, Rm = 8, T = 6, B = 16, t = p.t_ms, t0 = t[0], t1 = t[t.length-1];
+    const X = v => L + (v - t0) / (t1 - t0) * (W - L - Rm);
+    // event extent + zero line
+    if (e.start != null && e.end != null) { g.fillStyle = acc + '22'; const a = X((e.start - e.t) * 1000), b = X((e.end - e.t) * 1000); g.fillRect(Math.max(a, L), T, Math.min(b, W - Rm) - Math.max(a, L), H - T - B); }
+    g.strokeStyle = line; g.beginPath(); g.moveTo(X(0), T); g.lineTo(X(0), H - B); g.stroke();
+    g.fillStyle = mut; g.font = '10px system-ui'; g.textAlign = 'center';
+    const span = t1 - t0, step = [1,2,5,10,20,50,100,200,500,1000,2000,5000].find(s => span / s <= 8) || 10000;
+    for (let v = Math.ceil(t0 / step) * step; v <= t1; v += step) g.fillText(Math.abs(v) >= 1000 ? (v/1000)+' s' : v+' ms', X(v), H - 4);
+    g.textAlign = 'right';
+    const trs = [...Array(p.n_tr).keys()].map(j => trace(p, cur, j));
+    const path = (y, Y, col, w) => { g.strokeStyle = col; g.lineWidth = w; g.beginPath(); let up = false; for (let i = 0; i < y.length; i++) { if (isNaN(y[i])) { up = false; continue; } const xx = X(t[i]), yy = Y(y[i]); if (!up) { g.moveTo(xx, yy); up = true; } else g.lineTo(xx, yy); } g.stroke(); };
+    if (p.kind === 'stack') {
+      const dy = (H - T - B) / p.n_tr;
+      // one gain for the whole stack: robust amplitude over all traces of this event
+      const all = []; trs.forEach(y => { for (let i = 0; i < y.length; i += 3) if (!isNaN(y[i])) all.push(Math.abs(y[i] - y[0])); });
+      all.sort((a, b) => a - b); const amp = (all[Math.floor(all.length * 0.98)] || 1);
+      trs.forEach((y, j) => { const base = T + dy * (j + 0.5), m = y.find(v => !isNaN(v)) || 0, hi = p.highlight.includes(p.labels[j]);
+        path(y, v => base - (v - m) / amp * dy * 1.6 * gain, hi ? acc : fg, hi ? 1.4 : 0.7);
+        g.fillStyle = hi ? acc : mut; g.fillText(p.labels[j], L - 4, base + 3); });
+    } else {
+      const rows = p.kind === 'rows' ? p.n_tr : 1, rh = (H - T - B) / rows;
+      for (let r = 0; r < rows; r++) {
+        const js = p.kind === 'rows' ? [r] : [...Array(p.n_tr).keys()];
+        let lo = Infinity, hi = -Infinity; js.forEach(j => trs[j].forEach(v => { if (!isNaN(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }));
+        Object.entries(p.hlines).forEach(([k, v]) => { if (js.some(j => p.labels[j] === k) || p.kind === 'lines') { lo = Math.min(lo, v); hi = Math.max(hi, v); } });
+        if (!isFinite(lo)) { lo = 0; hi = 1; } if (hi === lo) hi = lo + 1; const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+        const y0 = T + r * rh, Y = v => y0 + rh - (v - lo) / (hi - lo) * rh;
+        g.strokeStyle = line; g.lineWidth = 1; g.beginPath(); g.moveTo(L, y0 + rh); g.lineTo(W - Rm, y0 + rh); g.stroke();
+        g.fillStyle = mut; g.fillText(hi.toPrecision(3), L - 4, y0 + 10); g.fillText(lo.toPrecision(3), L - 4, y0 + rh - 2);
+        Object.entries(p.hlines).forEach(([k, v]) => { if (p.kind === 'lines' || js.some(j => p.labels[j] === k)) { g.setLineDash([4, 3]); g.strokeStyle = mut; g.beginPath(); g.moveTo(L, Y(v)); g.lineTo(W - Rm, Y(v)); g.stroke(); g.setLineDash([]); } });
+        js.forEach((j, n) => { const col = (p.colors && p.colors[j]) || PAL[j % PAL.length]; path(trs[j], Y, col, 1);
+          g.fillStyle = col; g.textAlign = 'left'; g.fillText(p.labels[j], L + 4 + (p.kind === 'lines' ? n * 110 : 0), y0 + 10); g.textAlign = 'right'; });
+      }
+    }
+  });
+  const lab = labels[e.id]; document.getElementById('big').textContent = `#${e.id}  t = ${(+e.t).toFixed(3)} s`;
+  const le = document.getElementById('lab'); le.textContent = lab || 'unlabelled'; le.className = lab ? 'lab-' + lab : '';
+  const n = Object.keys(labels).length; document.getElementById('prog').textContent = `${cur + 1}/${EV.length} · ${n} labelled`;
+  document.getElementById('info').innerHTML = '<table>' + Object.entries(e).filter(([k, v]) => v !== null && typeof v !== 'object').map(([k, v]) => `<tr><td>${k}</td><td>${typeof v === 'number' ? +v.toPrecision(5) : v}</td></tr>`).join('') + '</table>';
+  list();
+}
+function visible() {
+  const f = document.getElementById('filt').value;
+  let idx = [...EV.keys()].filter(i => f === 'all' ? true : f === 'unlabelled' ? !labels[EV[i].id] : f.startsWith('lab:') ? labels[EV[i].id] === f.slice(4) : String(EV[i][f.split('=')[0]]) === f.split('=')[1]);
+  if (sortKey) idx.sort((a, b) => { const x = sortKey === 'label' ? (labels[EV[a].id] || '') : EV[a][sortKey], y = sortKey === 'label' ? (labels[EV[b].id] || '') : EV[b][sortKey]; return (x > y ? 1 : x < y ? -1 : 0) * sortDir; });
+  return idx;
+}
+function list() {
+  const cols = [...R.columns, 'label'], idx = visible();
+  const fmt = v => typeof v === 'number' ? (Number.isInteger(v) ? v : v.toFixed(2)) : (v ?? '');
+  document.getElementById('list').innerHTML = '<table><tr>' + cols.map(c => `<th data-k="${c}">${c}${sortKey === c ? (sortDir > 0 ? ' ↑' : ' ↓') : ''}</th>`).join('') + '</tr>' +
+    idx.map(i => { const e = EV[i], l = labels[e.id] || ''; return `<tr data-i="${i}" class="${i === cur ? 'cur' : ''}">` + cols.map(c => c === 'label' ? `<td class="lab-${l}">${l}</td>` : `<td>${fmt(e[c])}</td>`).join('') + '</tr>'; }).join('') + '</table>';
+  const row = document.querySelector('#list tr.cur'); if (row) row.scrollIntoView({block: 'nearest'});
+}
+document.getElementById('list').addEventListener('click', ev => { const th = ev.target.closest('th'); if (th) { const k = th.dataset.k; sortDir = sortKey === k ? -sortDir : 1; sortKey = k; list(); return; } const tr = ev.target.closest('tr[data-i]'); if (tr) { cur = +tr.dataset.i; draw(); } });
+// filter options: all, unlabelled, per label, and per value of any column with few distinct values
+(function () { const s = document.getElementById('filt'), opts = [['all', 'all events'], ['unlabelled', 'unlabelled']];
+  Object.values(R.labels).forEach(l => opts.push(['lab:' + l, 'labelled ' + l]));
+  R.columns.forEach(c => { const vals = [...new Set(EV.map(e => e[c]))]; if (vals.length > 1 && vals.length <= 8) vals.forEach(v => opts.push([c + '=' + v, c + ' = ' + v])); });
+  s.innerHTML = opts.map(([v, t]) => `<option value="${v}">${t}</option>`).join(''); s.onchange = () => { const idx = visible(); if (idx.length && !idx.includes(cur)) cur = idx[0]; draw(); }; })();
+function move(d) { const idx = visible(); if (!idx.length) return; let k = idx.indexOf(cur); k = k < 0 ? 0 : Math.min(Math.max(k + d, 0), idx.length - 1); cur = idx[k]; draw(); }
+function save() { localStorage.setItem(LK, JSON.stringify(labels)); }
+function setLab(l) { const id = EV[cur].id; if (l) labels[id] = l; else delete labels[id]; save(); move(1); if (!l) draw(); }
+document.addEventListener('keydown', ev => {
+  if (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT' || ev.metaKey || ev.ctrlKey) return;
+  const k = ev.key;
+  if (k === 'ArrowRight' || k === 'j') move(1); else if (k === 'ArrowLeft' || k === 'k') move(-1);
+  else if (R.labels[k]) setLab(R.labels[k]); else if (k === '0' || k === 'Backspace') setLab(null);
+  else if (k === '+' || k === '=') { gain *= 1.25; draw(); } else if (k === '-' || k === '_') { gain /= 1.25; draw(); }
+  else if (k === 'u') { const idx = visible(), s = idx.indexOf(cur); const nx = [...idx.slice(s + 1), ...idx.slice(0, s + 1)].find(i => !labels[EV[i].id]); if (nx != null) { cur = nx; draw(); } }
+  else return; ev.preventDefault();
+});
+document.getElementById('prev').onclick = () => move(-1); document.getElementById('next').onclick = () => move(1);
+document.getElementById('exp').onclick = () => {
+  const cols = Object.keys(EV[0]).filter(k => EV.every(e => e[k] === null || typeof e[k] !== 'object'));
+  const q = v => { v = v ?? ''; v = String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+  const rows = [[...cols, 'label'].join(',')].concat(EV.map(e => [...cols.map(c => q(e[c])), labels[e.id] || ''].join(',')));
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([rows.join('\n') + '\n'], {type: 'text/csv'}));
+  a.download = R.key.replace(/[^A-Za-z0-9._-]+/g, '_') + '_labels.csv'; a.click();
+};
+document.getElementById('impb').onclick = () => document.getElementById('imp').click();
+document.getElementById('imp').onchange = async ev => {
+  const txt = await ev.target.files[0].text(), lines = txt.trim().split(/\r?\n/), head = lines[0].split(','), ii = head.indexOf('id'), li = head.indexOf('label');
+  if (ii < 0 || li < 0) { alert('CSV needs id and label columns'); return; }
+  let n = 0; lines.slice(1).forEach(l => { const c = l.split(','), lab = (c[li] || '').trim(); if (lab) { labels[c[ii]] = lab; n++; } }); save(); draw(); alert(n + ' labels imported');
+};
+window.addEventListener('resize', draw);
+draw();
+</script></body></html>
+"""
