@@ -121,7 +121,8 @@ def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], t
                  columns: Sequence[str] | None = None, notes: str = "", key: str | None = None,
                  labels: dict[str, str] | None = None, rater: bool = False, fields: Sequence[str] | None = None,
                  shade: bool = True, outline: tuple[str, str] | None = None,
-                 markers: Sequence[tuple[str, str, str]] = (), legend: Sequence[tuple[str, str]] = ()) -> Path:
+                 markers: Sequence[tuple[str, str, str]] = (), legend: Sequence[tuple[str, str]] = (),
+                 outline_latency: Sequence[str] = ()) -> Path:
     """Write ``out_dir/index.html`` + ``out_dir/data.js``. ``columns``: event fields listed in the
     event table (default: ``id``, ``t`` and up to 4 more). ``key`` names the localStorage slot the
     labels live in (default: the title), so two pages never share labels by accident. ``labels``
@@ -134,7 +135,9 @@ def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], t
     found the event. ``outline=("start2", "end2")`` draws a second extent (another definition of
     the event's start and end, from those two event fields) as a dashed box. ``markers`` are
     ``(field, colour, name)``: a vertical line on every panel at that event field's time (s), where
-    the event has it. ``legend`` is ``(colour, text)`` pairs shown above the panels. Compare the exported files with :func:`read_ratings` and :func:`agreement`."""
+    the event has it. ``legend`` is ``(colour, text)`` pairs shown above the panels.
+    ``outline_latency`` names marker fields whose latency from the outline's start and to its end
+    is written on the dashed box (first panel) and listed with the event's fields. Compare the exported files with :func:`read_ratings` and :func:`agreement`."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     n = len(events)
@@ -164,7 +167,8 @@ def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], t
     payload = {"title": title, "key": key or title, "notes": notes, "columns": list(columns), "events": evs,
                "panels": pan, "labels": labels or LABELS, "rater": bool(rater), "shade": bool(shade),
                "outline": list(outline) if outline else None,
-               "markers": [list(m) for m in markers], "legend": [list(x) for x in legend]}
+               "markers": [list(m) for m in markers], "legend": [list(x) for x in legend],
+               "outline_latency": list(outline_latency)}
     (out / "data.js").write_text("window.REVIEW = " + json.dumps(payload, separators=(",", ":")) + ";\n")
     page = _PAGE.replace("__TITLE__", html.escape(title))
     path = out / "index.html"
@@ -330,7 +334,14 @@ function draw() {
     // event extent + zero line
     if (R.shade && e.start != null && e.end != null) { g.fillStyle = acc + '22'; const a = X((e.start - e.t) * 1000), b = X((e.end - e.t) * 1000); g.fillRect(Math.max(a, L), T, Math.min(b, W - Rm) - Math.max(a, L), H - T - B); }
     if (R.outline && e[R.outline[0]] != null && e[R.outline[1]] != null) { const a = X((e[R.outline[0]] - e.t) * 1000), b = X((e[R.outline[1]] - e.t) * 1000);
-      g.save(); g.setLineDash([5, 3]); g.strokeStyle = '#d9822b'; g.lineWidth = 1.5; g.strokeRect(Math.max(a, L), T + 1, Math.min(b, W - Rm) - Math.max(a, L), H - T - B - 2); g.restore(); }
+      g.save(); g.setLineDash([5, 3]); g.strokeStyle = '#d9822b'; g.lineWidth = 1.5; g.strokeRect(Math.max(a, L), T + 1, Math.min(b, W - Rm) - Math.max(a, L), H - T - B - 2); g.restore();
+      if (pi === 0) { const s0 = e[R.outline[0]], s1 = e[R.outline[1]], fmt = v => (v >= 0 ? '+' : '') + v.toFixed(1);
+        const lines = [`${((s1 - s0) * 1000).toFixed(1)} ms long`].concat((R.outline_latency || []).filter(f => e[f] != null).map(f => {
+          const nm = ((R.markers || []).find(m => m[0] === f) || [f, '', f])[2]; return `${nm}: ${fmt((e[f] - s0) * 1000)} ms from start, ${fmt((e[f] - s1) * 1000)} ms from end`; }));
+        g.save(); g.font = '11px system-ui'; g.textAlign = 'left'; const tx = Math.min(Math.max(b + 6, L + 4), W - Rm - 4); const right = tx + 260 > W - Rm;
+        g.textAlign = right ? 'right' : 'left'; const xx = right ? Math.max(a, L) - 6 : tx;
+        lines.forEach((ln, i) => { g.fillStyle = css('--bg'); const w = g.measureText(ln).width; g.globalAlpha = 0.8; g.fillRect(right ? xx - w - 2 : xx - 2, T + 4 + 14 * i, w + 4, 13); g.globalAlpha = 1; g.fillStyle = '#d9822b'; g.fillText(ln, xx, T + 14 + 14 * i); });
+        g.restore(); } }
     for (const [f, col] of (R.markers || [])) { if (e[f] == null) continue; const xm = X((e[f] - e.t) * 1000); if (xm < L || xm > W - Rm) continue;
       g.save(); g.strokeStyle = col; g.lineWidth = 1.5; g.beginPath(); g.moveTo(xm, T); g.lineTo(xm, H - B); g.stroke(); g.restore(); }
     g.strokeStyle = line; g.beginPath(); g.moveTo(X(0), T); g.lineTo(X(0), H - B); g.stroke();
@@ -367,7 +378,8 @@ function draw() {
   const lab = labels[e.id]; document.getElementById('big').textContent = `#${e.id}  t = ${(+e.t).toFixed(3)} s`;
   const le = document.getElementById('lab'); le.textContent = lab || 'unlabelled'; le.className = lab ? 'lab-' + lab : '';
   const n = Object.keys(labels).length; document.getElementById('prog').textContent = `${cur + 1}/${EV.length} · ${n} labelled`;
-  document.getElementById('info').innerHTML = '<table>' + Object.entries(e).filter(([k, v]) => v !== null && typeof v !== 'object').map(([k, v]) => `<tr><td>${k}</td><td>${typeof v === 'number' ? +v.toPrecision(5) : v}</td></tr>`).join('') + '</table>';
+  const extra = {}; if (R.outline && e[R.outline[0]] != null && e[R.outline[1]] != null) (R.outline_latency || []).forEach(f => { if (e[f] != null) { extra[f + ' − ' + R.outline[0] + ' ms'] = (e[f] - e[R.outline[0]]) * 1000; extra[f + ' − ' + R.outline[1] + ' ms'] = (e[f] - e[R.outline[1]]) * 1000; } });
+  document.getElementById('info').innerHTML = '<table>' + Object.entries({...e, ...extra}).filter(([k, v]) => v !== null && typeof v !== 'object').map(([k, v]) => `<tr><td>${k}</td><td>${typeof v === 'number' ? +v.toPrecision(5) : v}</td></tr>`).join('') + '</table>';
   list();
 }
 function visible() {
