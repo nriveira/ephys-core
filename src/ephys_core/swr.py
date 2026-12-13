@@ -500,3 +500,53 @@ def swr_nss(ts: TimeSeries, channel: str, layout=None, progress=None, **p):
     extra = {**chosen, "rejected": rejected, "n_rejected": len(rejected),
              "scan": scan_trace(t, nss, np.zeros_like(nss)), "rate_hz": float(ts.fs and rate)}
     return kept, stats, extra
+
+
+# ---------------------------------------------------------------------------
+# event extent from the Hilbert envelope: mean-power crossings
+# ---------------------------------------------------------------------------
+
+def mean_power_bounds(band: np.ndarray, t: np.ndarray, windows: list[tuple[float, float]], fs: float | None = None,
+                      reference: float | None = None, smooth_ms: float = 0.0) -> list[dict]:
+    """Start and end of each event where its ripple power crosses the session's average ripple power.
+
+    ``band`` is the ripple-band signal (already filtered) on the time grid ``t``. Power is the squared
+    Hilbert amplitude, optionally smoothed over ``smooth_ms``; ``reference`` is the level to cross
+    (default: the mean power of ``band``, i.e. zero of the power z-scored around its mean). For each
+    ``(a, b)`` search window the peak is the largest power inside it; the event **starts** at the last
+    upward crossing of the reference before the peak (power goes from below to above the mean) and
+    **ends** at the first downward crossing after it (back to the mean, the "zero line" of the
+    mean-subtracted power). Crossing times are linearly interpolated between samples.
+
+    Returns one dict per window: ``peak``, ``start``, ``end``, ``duration``, ``peak_power_ratio``
+    (peak power / reference); ``start``/``end`` are None when the power never comes back below the
+    reference within the data. The amplitude version (``sqrt(power)`` above ``sqrt(reference)``) gives
+    the same times, so this is also "envelope above its RMS"."""
+    band = np.asarray(band, dtype=float)
+    t = np.asarray(t, dtype=float)
+    fs = float(fs) if fs else 1.0 / float(np.median(np.diff(t)))
+    p = envelope(band, fs, 0.0) ** 2
+    if smooth_ms > 0:
+        p = moving_average(p, max(1, int(round(smooth_ms / 1000.0 * fs))))
+    ref = float(np.mean(p)) if reference is None else float(reference)
+    above = p > ref
+    out = []
+    for a, b in windows:
+        i0, i1 = int(np.searchsorted(t, a)), int(np.searchsorted(t, b, "right"))
+        i0, i1 = max(i0, 0), min(max(i1, i0 + 1), t.size)
+        k = i0 + int(np.argmax(p[i0:i1]))
+        e = {"peak": float(t[k]), "peak_power_ratio": float(p[k] / ref) if ref > 0 else None,
+             "start": None, "end": None, "duration": None}
+        if above[k]:
+            below_before = np.flatnonzero(~above[:k])
+            below_after = np.flatnonzero(~above[k:])
+            if below_before.size:
+                j = int(below_before[-1])                       # last sample at/below, j+1 is above
+                e["start"] = float(t[j] + (ref - p[j]) / (p[j + 1] - p[j]) * (t[j + 1] - t[j]))
+            if below_after.size:
+                j = k + int(below_after[0])                     # first sample back at/below
+                e["end"] = float(t[j - 1] + (p[j - 1] - ref) / (p[j - 1] - p[j]) * (t[j] - t[j - 1]))
+            if e["start"] is not None and e["end"] is not None:
+                e["duration"] = e["end"] - e["start"]
+        out.append(e)
+    return out

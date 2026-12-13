@@ -83,3 +83,20 @@ def test_kappas_and_agreement(tmp_path):
     assert ag["pairwise"][0]["n"] == 3 and ag["pairwise"][0]["agree"] == pytest.approx(2 / 3)
     assert [d["id"] for d in ag["disagreements"]] == [1]
     assert ag["n_items"] == 4 and ag["n_all_rated"] == 3
+
+
+def test_mean_power_bounds_finds_burst_edges():
+    from ephys_core.swr import mean_power_bounds
+    fs = 1250.0
+    t = np.arange(0, 4, 1 / fs)
+    rng = np.random.default_rng(1)
+    x = rng.normal(0, 1, t.size) * 0.2
+    burst = (t > 2.0) & (t < 2.05)
+    x = x + np.where(burst, 10 * np.sin(2 * np.pi * 180 * t) * np.hanning(burst.sum()).repeat(1)[np.cumsum(burst) - 1], 0)
+    from ephys_core.swr import ripple_band
+    band = ripple_band(x, fs, 120, 250)
+    (e,) = mean_power_bounds(band, t, [(1.9, 2.15)], fs=fs)
+    assert 2.0 < e["peak"] < 2.05 and e["peak_power_ratio"] > 50
+    assert 1.95 < e["start"] < 2.015 and 2.035 < e["end"] < 2.1 and e["duration"] == pytest.approx(e["end"] - e["start"])
+    (q,) = mean_power_bounds(band, t, [(0.5, 0.6)], fs=fs, reference=1e9)    # never above: no bounds
+    assert q["start"] is None and q["end"] is None

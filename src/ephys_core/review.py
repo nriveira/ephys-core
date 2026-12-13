@@ -120,7 +120,7 @@ def _jsonable(v):
 def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], title: str,
                  columns: Sequence[str] | None = None, notes: str = "", key: str | None = None,
                  labels: dict[str, str] | None = None, rater: bool = False, fields: Sequence[str] | None = None,
-                 shade: bool = True) -> Path:
+                 shade: bool = True, outline: tuple[str, str] | None = None) -> Path:
     """Write ``out_dir/index.html`` + ``out_dir/data.js``. ``columns``: event fields listed in the
     event table (default: ``id``, ``t`` and up to 4 more). ``key`` names the localStorage slot the
     labels live in (default: the title), so two pages never share labels by accident. ``labels``
@@ -130,7 +130,8 @@ def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], t
     and exports them with a ``rater`` column; ``fields`` keeps only those event fields in the page
     (``id`` and ``t`` always), so a blind page carries no detector scores or source at all, not even
     in ``data.js``; ``shade=False`` drops the start/end shading, which would show which detector
-    found the event. Compare the exported files with :func:`read_ratings` and :func:`agreement`."""
+    found the event. ``outline=("start2", "end2")`` draws a second extent (another definition of
+    the event's start and end, from those two event fields) as a dashed box. Compare the exported files with :func:`read_ratings` and :func:`agreement`."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     n = len(events)
@@ -158,7 +159,8 @@ def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], t
                     "highlight": list(p.highlight), "n_tr": int(p.data.shape[1]), "n_s": int(p.data.shape[2]),
                     "b64": b64, "scale": scale})
     payload = {"title": title, "key": key or title, "notes": notes, "columns": list(columns), "events": evs,
-               "panels": pan, "labels": labels or LABELS, "rater": bool(rater), "shade": bool(shade)}
+               "panels": pan, "labels": labels or LABELS, "rater": bool(rater), "shade": bool(shade),
+               "outline": list(outline) if outline else None}
     (out / "data.js").write_text("window.REVIEW = " + json.dumps(payload, separators=(",", ":")) + ";\n")
     page = _PAGE.replace("__TITLE__", html.escape(title))
     path = out / "index.html"
@@ -320,6 +322,8 @@ function draw() {
     const X = v => L + (v - t0) / (t1 - t0) * (W - L - Rm);
     // event extent + zero line
     if (R.shade && e.start != null && e.end != null) { g.fillStyle = acc + '22'; const a = X((e.start - e.t) * 1000), b = X((e.end - e.t) * 1000); g.fillRect(Math.max(a, L), T, Math.min(b, W - Rm) - Math.max(a, L), H - T - B); }
+    if (R.outline && e[R.outline[0]] != null && e[R.outline[1]] != null) { const a = X((e[R.outline[0]] - e.t) * 1000), b = X((e[R.outline[1]] - e.t) * 1000);
+      g.save(); g.setLineDash([5, 3]); g.strokeStyle = '#d9822b'; g.lineWidth = 1.5; g.strokeRect(Math.max(a, L), T + 1, Math.min(b, W - Rm) - Math.max(a, L), H - T - B - 2); g.restore(); }
     g.strokeStyle = line; g.beginPath(); g.moveTo(X(0), T); g.lineTo(X(0), H - B); g.stroke();
     g.fillStyle = mut; g.font = '10px system-ui'; g.textAlign = 'center';
     const span = t1 - t0, step = [1,2,5,10,20,50,100,200,500,1000,2000,5000].find(s => span / s <= 8) || 10000;
