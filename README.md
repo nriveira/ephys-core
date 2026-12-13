@@ -67,6 +67,7 @@ Use `paths.is_available()` to skip work that needs it.
 | `detect` | detector registry, theta, immobility, online-detection pulses, `compare` |
 | `dentate`, `stim`, `phase`, `features`, `triggered`, `sections` | dentate spikes, stimulus artefacts, theta phase, per-event features, triggered averages, recording sections |
 | `spikes`, `sorting` | threshold spike detection; MountainSort5 sorting (needs the `sorting` extra) |
+| `tracking` | animal position from behaviour video: `Track` (per-frame x, y, quality, synced times; speed, heading, CSV), `CentroidTracker` (background subtraction, largest blob in an arena ROI), `load_dlc_csv`; any tracker returning a `Track` plugs in |
 | `report` | `Report`: a self-contained `index.html` that steps through a run's figures, tables and parameters |
 | `viewer` | the browser viewer (`ephys-viewer`, `ephys-viewer --demo`) |
 
