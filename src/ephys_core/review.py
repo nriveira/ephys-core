@@ -35,7 +35,7 @@ from typing import Iterable, Sequence
 
 import numpy as np
 
-__all__ = ["Panel", "snippets", "write_review", "read_labels", "read_ratings", "agreement", "cohen_kappa",
+__all__ = ["Panel", "snippets", "write_review", "write_browse", "read_labels", "read_ratings", "agreement", "cohen_kappa",
            "fleiss_kappa", "LABELS"]
 
 LABELS = {"1": "yes", "2": "no", "3": "unsure"}
@@ -176,6 +176,23 @@ def write_review(out_dir: str | Path, events: list[dict], panels: list[Panel], t
     return path
 
 
+def write_browse(review_dir: str | Path, labels: dict[int, str], name: str = "browse.html", title: str | None = None,
+                 rater: str = "") -> Path:
+    """A view-only page next to an existing review page (shares its ``data.js``) that flips through
+    events by their hand label: the filter starts on the first label class, the list shows only
+    labelled events, and labelling keys are off. ``labels`` is {event id: label}, e.g. from
+    :func:`read_labels`. Returns the page path."""
+    d = Path(review_dir)
+    page = (d / "index.html").read_text()
+    js = {"labels": {str(k): v for k, v in labels.items()}, "title": title, "rater": rater}
+    stem = Path(name).stem
+    (d / f"{stem}_labels.js").write_text("window.FIXED = " + json.dumps(js) + ";\n")
+    page = page.replace('<script src="data.js"></script>', f'<script src="data.js"></script><script src="{stem}_labels.js"></script>')
+    out = d / name
+    out.write_text(page)
+    return out
+
+
 def read_ratings(paths: Iterable[str | Path]) -> dict[str, dict[int, str]]:
     """{rater: {event id: label}} from exported CSVs. The rater is the file's ``rater`` column, else
     the file name; two files of one rater are merged (the later file wins)."""
@@ -302,13 +319,15 @@ if (R.rater) {
   while (!RATER) RATER = (prompt('Your name or initials (your labels are saved under it):') || '').trim().replace(/[^A-Za-z0-9._ -]+/g, '');
   localStorage.setItem('review:' + R.key + ':rater', RATER);
 }
-const LK = 'review:' + R.key + (RATER ? ':' + RATER : '');
+const FIX = window.FIXED || null;
+const LK = FIX ? null : 'review:' + R.key + (RATER ? ':' + RATER : '');
+if (FIX && FIX.title) R.title = FIX.title;
 document.title = R.title; document.getElementById('ttl').textContent = R.title;
 document.getElementById('notes').textContent = R.notes || '';
 if ((R.legend || []).length) { const lg = document.createElement('div'); lg.style.cssText = 'padding:0 14px 6px;font-size:12px;display:flex;gap:14px;flex-wrap:wrap';
   lg.innerHTML = R.legend.map(([c, t]) => `<span><span style="display:inline-block;width:14px;height:10px;margin-right:5px;vertical-align:-1px;${c.startsWith('box:') ? 'border:1.5px dashed ' + c.slice(4) : c.startsWith('fill:') ? 'background:' + c.slice(5) : 'border-left:2px solid ' + c}"></span>${t}</span>`).join('');
   document.getElementById('notes').after(lg); }
-let labels = JSON.parse(localStorage.getItem(LK) || '{}'), cur = 0, gain = 1, sortKey = null, sortDir = 1;
+let labels = FIX ? FIX.labels : JSON.parse(localStorage.getItem(LK) || '{}'), cur = 0, gain = 1, sortKey = null, sortDir = 1;
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 // decode panels
 for (const p of R.panels) {
@@ -329,7 +348,8 @@ function draw() {
     const c = canv[pi], W = c.clientWidth, H = p.height, dpr = window.devicePixelRatio || 1;
     c.width = W * dpr; c.height = H * dpr; c.style.height = H + 'px';
     const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
-    const L = p.kind === 'stack' ? 90 : 60, Rm = 8, T = 6, B = 16, t = p.t_ms, t0 = t[0], t1 = t[t.length-1];
+    const L = 90,   // one left margin for every panel, so the time axes line up
+      Rm = 8, T = 6, B = 16, t = p.t_ms, t0 = t[0], t1 = t[t.length-1];
     const X = v => L + (v - t0) / (t1 - t0) * (W - L - Rm);
     // event extent + zero line
     if (R.shade && e.start != null && e.end != null) { g.fillStyle = acc + '22'; const a = X((e.start - e.t) * 1000), b = X((e.end - e.t) * 1000); g.fillRect(Math.max(a, L), T, Math.min(b, W - Rm) - Math.max(a, L), H - T - B); }
@@ -402,8 +422,8 @@ document.getElementById('list').addEventListener('click', ev => { const th = ev.
   R.columns.forEach(c => { const vals = [...new Set(EV.map(e => e[c]))]; if (vals.length > 1 && vals.length <= 8) vals.forEach(v => opts.push([c + '=' + v, c + ' = ' + v])); });
   s.innerHTML = opts.map(([v, t]) => `<option value="${v}">${t}</option>`).join(''); s.onchange = () => { const idx = visible(); if (idx.length && !idx.includes(cur)) cur = idx[0]; draw(); }; })();
 function move(d) { const idx = visible(); if (!idx.length) return; let k = idx.indexOf(cur); k = k < 0 ? 0 : Math.min(Math.max(k + d, 0), idx.length - 1); cur = idx[k]; draw(); }
-function save() { localStorage.setItem(LK, JSON.stringify(labels)); }
-function setLab(l) { const id = EV[cur].id; if (l) labels[id] = l; else delete labels[id]; save(); move(1); if (!l) draw(); }
+function save() { if (!FIX) localStorage.setItem(LK, JSON.stringify(labels)); }
+function setLab(l) { if (FIX) return; const id = EV[cur].id; if (l) labels[id] = l; else delete labels[id]; save(); move(1); if (!l) draw(); }
 document.addEventListener('keydown', ev => {
   if (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT' || ev.metaKey || ev.ctrlKey) return;
   const k = ev.key;
@@ -456,6 +476,13 @@ document.getElementById('imp').onchange = async ev => {
 };
 if (R.rater) { const w = document.getElementById('who'); w.innerHTML = `rater <b>${RATER}</b> <button id="chg">change</button>`;
   document.getElementById('chg').onclick = () => { localStorage.removeItem('review:' + R.key + ':rater'); location.reload(); }; }
+if (FIX) {   // view-only: browse the labelled events class by class
+  ['exp', 'impb'].forEach(id => document.getElementById(id).style.display = 'none');
+  const s = document.getElementById('filt'); s.querySelectorAll('option').forEach(o => { if (!o.value.startsWith('lab:')) o.remove(); });
+  [...s.options].forEach(o => { const l = o.value.slice(4); o.textContent = `${l} (${Object.values(labels).filter(v => v === l).length})`; });
+  const hint = [...document.querySelectorAll('header span')].find(x => x.textContent.includes('label ·')); if (hint) hint.innerHTML = '<kbd>←</kbd><kbd>→</kbd> flip · pick a class in the menu · <kbd>+</kbd><kbd>−</kbd> gain' + (FIX.rater ? ` · labels by <b>${FIX.rater}</b>` : '');
+  s.value = s.options[0].value; const idx = visible(); if (idx.length) cur = idx[0];
+}
 window.addEventListener('resize', draw);
 draw();
 </script></body></html>

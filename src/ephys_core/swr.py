@@ -506,6 +506,14 @@ def swr_nss(ts: TimeSeries, channel: str, layout=None, progress=None, **p):
 # event extent from the Hilbert envelope: mean-power crossings
 # ---------------------------------------------------------------------------
 
+def ripple_power(band: np.ndarray, fs: float, smooth_ms: float = 0.0) -> np.ndarray:
+    """Squared Hilbert amplitude of a ripple-band signal, smoothed (centred moving average) over ``smooth_ms``."""
+    p = envelope(np.asarray(band, dtype=float), fs, 0.0) ** 2
+    if smooth_ms > 0:
+        p = moving_average(p, max(1, int(round(smooth_ms / 1000.0 * fs))))
+    return p
+
+
 def mean_power_bounds(band: np.ndarray, t: np.ndarray, windows: list[tuple[float, float]], fs: float | None = None,
                       reference: float | None = None, smooth_ms: float = 0.0) -> list[dict]:
     """Start and end of each event where its ripple power crosses the session's average ripple power.
@@ -522,12 +530,9 @@ def mean_power_bounds(band: np.ndarray, t: np.ndarray, windows: list[tuple[float
     (peak power / reference); ``start``/``end`` are None when the power never comes back below the
     reference within the data. The amplitude version (``sqrt(power)`` above ``sqrt(reference)``) gives
     the same times, so this is also "envelope above its RMS"."""
-    band = np.asarray(band, dtype=float)
     t = np.asarray(t, dtype=float)
     fs = float(fs) if fs else 1.0 / float(np.median(np.diff(t)))
-    p = envelope(band, fs, 0.0) ** 2
-    if smooth_ms > 0:
-        p = moving_average(p, max(1, int(round(smooth_ms / 1000.0 * fs))))
+    p = ripple_power(band, fs, smooth_ms)
     ref = float(np.mean(p)) if reference is None else float(reference)
     above = p > ref
     out = []
