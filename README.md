@@ -68,6 +68,7 @@ Use `paths.is_available()` to skip work that needs it.
 | `dentate`, `stim`, `phase`, `features`, `triggered`, `sections` | dentate spikes, stimulus artefacts, theta phase, per-event features, triggered averages, recording sections |
 | `spikes`, `sorting` | threshold spike detection; MountainSort5 sorting (needs the `sorting` extra) |
 | `tracking` | animal position from behaviour video: `Track` (per-frame x, y, quality, synced times; speed, heading, CSV), `CentroidTracker` (background subtraction, largest blob in an arena ROI), `load_dlc_csv`; any tracker returning a `Track` plugs in |
+| `causal_swr` | online-capable ripple detector: causal Butterworth bandpass → FIR-Hilbert power (trailing smoothing) → threshold crossing, with a noise-channel veto (must be a different channel) and an accelerometer veto; `detect_causal` returns every crossing with its veto reasons |
 | `motion` | head-accelerometer movement: `dynamic_acceleration` (\|acc − gravity\|, causal by default so it works online), `window_mean`, `movement_gate` (veto events whose preceding 0.5 s moved more than a threshold, e.g. ripple detections during movement) |
 | `review` | hand verification of detected events: `snippets` + `write_review` give a no-server page to step through candidates (laminar stacks, traces, fields) and label them 1 yes / 2 no / 3 unsure, exported as CSV |
 | `report` | `Report`: a self-contained `index.html` that steps through a run's figures, tables and parameters |
