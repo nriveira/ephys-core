@@ -101,7 +101,9 @@ class ScreenParams:
     p_likely: float = 0.01
     p_possible: float = 0.05
     polarity_min: float = 0.7
-    freq_range: tuple[float, float] = (100.0, 250.0)
+    freq_range: tuple[float, float] = (120.0, 250.0)
+    sw_max_uV: float = 2000.0              # a mean "sharp wave" larger than this is an artefact; 0 = no ceiling
+    shared_max: float = 0.8                # events on nearly every channel at once are common-mode; 1 = off
     # output
     batch: int = 8                         # channels decimated per pass over the file
     n_examples: int = 6
@@ -339,24 +341,43 @@ def _summarise(ch: ChannelScreen, ctx: dict, fs: float, duration_s: float, p: Sc
         "sw_polarity": pol if n_sw else "", "sw_polarity_frac": pol_cons, "sw_mean_uV": sw_mean,
         "sw_excess_per_min": (n * (sw_frac - chance)) / (duration_s / 60.0) if n and duration_s > 0 else 0.0,
     }
+    ch.summary["flags"] = flags(ch.summary, p)
     ch.summary["verdict"] = verdict(ch.summary, p)
     for e in kept + ch.rejected:
         e.pop("_k", None)
         e.pop("_snip", None)
 
 
+def flags(s: dict, p: ScreenParams) -> str:
+    """Signs that a channel's events are not ripples whatever the sharp-wave test says, measured on
+    U3 (2026-12): sharp transients of several mV ring in the band at its low edge (~100 Hz) and carry
+    a huge "sharp wave"; common-mode events appear on nearly every channel at once."""
+    out = []
+    f = s["freq_hz"]
+    if s["n_kept"] and np.isfinite(f) and not p.freq_range[0] <= f <= p.freq_range[1]:
+        out.append("frequency")
+    if p.sw_max_uV and np.isfinite(s["sw_mean_uV"]) and abs(s["sw_mean_uV"]) > p.sw_max_uV:
+        out.append("sw_too_large")
+    if p.shared_max < 1 and np.isfinite(s["shared"]) and s["shared"] >= p.shared_max:
+        out.append("common_mode")
+    return ",".join(out)
+
+
 def verdict(s: dict, p: ScreenParams) -> str:
     """``likely``: at least ``min_events`` kept events, sharp waves more often than chance
     (p < ``p_likely`` and at least twice the chance rate), one polarity for ≥ ``polarity_min`` of
-    them, and a median frequency inside ``freq_range``. ``possible``: at least half that many events
-    and p < ``p_possible``. ``unlikely`` otherwise; ``no events`` when nothing survived."""
+    them, and no :func:`flags` (median frequency inside ``freq_range``, mean sharp wave under
+    ``sw_max_uV``, not common-mode). ``possible``: at least half that many events, p < ``p_possible``
+    and no flags. ``unlikely`` otherwise; ``no events`` when nothing survived."""
     n = s["n_kept"]
     if n == 0:
         return "no events"
+    if s.get("flags"):
+        return "unlikely"
     p_sw = s["sw_p"] if np.isfinite(s["sw_p"]) else 1.0
     if (n >= p.min_events and p_sw < p.p_likely and s["sw_frac"] >= 2 * s["sw_chance"]
             and (s["sw_polarity_frac"] or 0) >= p.polarity_min
-            and p.freq_range[0] <= (s["freq_hz"] if np.isfinite(s["freq_hz"]) else 0) <= p.freq_range[1]):
+            and np.isfinite(s["freq_hz"])):
         return "likely"
     if n >= max(1, p.min_events // 2) and p_sw < p.p_possible:
         return "possible"
@@ -500,7 +521,7 @@ def _jsonable(d):
 # output
 # ---------------------------------------------------------------------------
 
-TABLE_COLUMNS = ["rank", "channel", "verdict", "n_kept", "rate_per_min", "freq_hz", "duration_ms", "amp_uV",
+TABLE_COLUMNS = ["rank", "channel", "verdict", "flags", "n_kept", "rate_per_min", "freq_hz", "duration_ms", "amp_uV",
                  "sw_frac", "sw_chance", "sw_p", "sw_polarity", "sw_polarity_frac", "sw_mean_uV", "narrow",
                  "shared", "n_candidates", "rejected"]
 

@@ -104,3 +104,19 @@ def test_cli_on_npy(tmp_path):
     np.save(f, np.asarray(ts.data, dtype=np.float32))
     assert scr.main([str(f), "--fs", "3000", "--out", str(tmp_path / "out"), "--no-report"]) == 0
     assert (tmp_path / "out" / "channels.csv").exists()
+
+
+def test_large_low_frequency_transients_are_flagged():
+    """Sharp mV transients ring at the band's low edge and look like a sharp wave; they must not count."""
+    fs, duration = 3000.0, 120.0
+    rng = np.random.default_rng(3)
+    n = int(duration * fs)
+    t = np.arange(n) / fs
+    y = 15.0 * rng.standard_normal(n)
+    for c in np.arange(2.0, duration - 2.0, 3.0):
+        tt = t - c
+        y += 4000.0 * np.exp(-np.abs(tt) / 0.004)          # a 4 mV spike: broadband, mostly low frequency
+    ts = dio.TimeSeries(t, np.column_stack([y]), ["X"], fs, source="synthetic", units=["uV"])
+    s = scr.screen(ts, narrow_min=0).channels[0].summary
+    assert s["n_kept"] >= 10
+    assert s["flags"] and s["verdict"] == "unlikely"
