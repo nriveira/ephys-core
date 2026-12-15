@@ -18,6 +18,7 @@ sorting = ["spikeinterface>=0.101", "mountainsort5>=0.5"]
 [project.scripts]
 ephys-paths = "ephys_core.paths:main"
 ephys-viewer = "ephys_core.viewer.__main__:main"
+ephys-swr-screen = "ephys_core.swr_screen:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "matplotlib>=3.7"]

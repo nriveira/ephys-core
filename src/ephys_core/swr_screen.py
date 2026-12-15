@@ -1,0 +1,762 @@
+"""Screen every channel of a recording for sharp-wave ripples, with no probe map.
+
+For electrodes whose layout is unknown (custom arrays, wire bundles, a probe whose map has not been
+written down yet) nothing is assumed about which contact sits where. Every channel is screened on
+its own with the standard single-channel ripple detector (the normalised squared signal of
+:func:`ephys_core.swr.nss_events`: band-pass, square, smooth, normalise, 5 SD peak, 2 SD edges,
+15–100 ms), and the events are then checked with evidence that a single channel can give:
+
+* **rate** — kept events per minute of recording.
+* **peak frequency** — zero crossings of the event in a *wider* band (``freq_band``, 80–300 Hz),
+  so the estimate is not forced into the detection band. Ripples sit around 140–200 Hz.
+* **duration** — between the 2 SD crossings.
+* **sharp wave** — the 2–40 Hz LFP of the *same* channel, robust z over the session, at its
+  largest deflection within ±``sw_win_ms`` of the ripple peak. The same measure at random times
+  gives the chance level, and a binomial test says whether events carry a sharp wave more often
+  than chance. The sign of a sharp wave depends on where the contact is (positive above
+  radiatum, negative in it), so ``sw_polarity`` reports the majority sign and how consistent it is;
+  a real ripple channel has one polarity.
+* **triggered average** — the wideband and 2–40 Hz LFP averaged on the event peaks; a sharp wave
+  shows up as a slow deflection under the ripple (``sw_mean_uV``).
+* **narrow band** — how much more the ripple band rises during the event than 300–450 Hz does
+  (``narrow``). Muscle and connector noise are broadband (≈1); a ripple is not, even with the
+  spikes riding on it.
+* **shared** — the fraction of the other screened channels with an event at the same time. Kept as
+  a measure; ripples can be shared by neighbouring contacts, so it is a veto only if asked for.
+
+Vetoes, each optional and each leaving the event in ``rejected`` with its reason:
+``duration`` (always), ``broadband`` (``narrow_min``; 0 = off), ``line_noise`` (``line_max``; a burst
+of mains hum), ``reference`` (only when a ``noise_channel`` is named: its NSS is high too),
+``movement`` (only when the recording has accelerometer / aux channels, or ``aux`` names them) and
+``global`` (only when ``global_frac`` is set).
+
+Each channel gets a **verdict** — ``likely`` / ``possible`` / ``unlikely`` / ``no events`` (rules in
+:func:`verdict`) — and the channels are ranked by it and by the rate of events carrying a sharp
+wave above chance. Thresholds are SDs of a squared signal, so plain noise yields a few events per
+session on every channel: the sharp-wave test against chance, not the count, is what separates a
+ripple channel from a noisy one.
+
+    from ephys_core import io, swr_screen
+    ts = io.load(paths.data("U3/2026-12-09_13-39-06"))
+    res = swr_screen.screen(ts)                       # all electrode channels
+    print(swr_screen.format_table(res))
+    swr_screen.write_report(res, out_dir)             # index.html with ranked table + figures
+
+``ephys-swr-screen PATH`` does the same from the command line, for one recording or every
+recording under a folder.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+from .analysis import bandpass, moving_average, remove_line
+from .detect import motion_z
+from .io import TimeSeries
+from .swr import decimated, line_fraction, nss_events
+
+VERDICTS = ("likely", "possible", "unlikely", "no events")
+
+
+@dataclass
+class ScreenParams:
+    # detection: the standard normalised-squared-signal method
+    low_hz: float = 120.0
+    high_hz: float = 200.0
+    order: int = 3
+    smooth_ms: float = 8.8
+    high_sd: float = 5.0
+    low_sd: float = 2.0
+    min_ms: float = 15.0
+    max_ms: float = 100.0
+    merge_ms: float = 30.0
+    rate_hz: float = 1250.0
+    line_hz: float = 60.0                  # notch mains harmonics inside the band first; 0 = off (50 in Europe)
+    # evidence
+    freq_band: tuple[float, float] = (80.0, 300.0)
+    sw_band: tuple[float, float] = (2.0, 40.0)
+    sw_win_ms: float = 50.0
+    sw_z: float = 3.0
+    n_chance: int = 2000
+    hf_band: tuple[float, float] = (300.0, 450.0)
+    # vetoes (all optional)
+    narrow_min: float = 3.0                # broadband veto: band rise / high-frequency rise below this; 0 = off
+    line_max: float = 0.5                  # line-noise veto: share of excess power at a mains harmonic; 1 = off
+    noise_channel: str | None = None       # a contact that should not see ripples; None = no reference veto
+    noise_sd: float = 3.0
+    aux: str | list[str] | None = "auto"   # "auto" = the recording's aux channels if any; None = no movement veto
+    move_z: float = 2.0
+    global_frac: float | None = None       # reject when at least this share of other channels co-detect; None = off
+    coincide_ms: float = 10.0
+    # verdict
+    min_events: int = 10
+    p_likely: float = 0.01
+    p_possible: float = 0.05
+    polarity_min: float = 0.7
+    freq_range: tuple[float, float] = (100.0, 250.0)
+    # output
+    batch: int = 8                         # channels decimated per pass over the file
+    n_examples: int = 6
+    example_ms: float = 150.0
+    seed: int = 0
+
+
+@dataclass
+class ChannelScreen:
+    name: str
+    index: int                              # recorded position, 0-based
+    events: list[dict] = field(default_factory=list)
+    rejected: list[dict] = field(default_factory=list)
+    summary: dict = field(default_factory=dict)
+    average: dict = field(default_factory=dict)     # triggered averages on the kept events
+    examples: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class ScreenResult:
+    source: str
+    stream: str
+    duration_s: float
+    fs: float
+    params: dict
+    channels: list[ChannelScreen]
+    vetoes: dict                             # which optional vetoes actually ran
+    notes: list[str] = field(default_factory=list)
+
+    def ranked(self) -> list[ChannelScreen]:
+        return sorted(self.channels, key=rank_key)
+
+    def table(self) -> list[dict]:
+        return [{"rank": i + 1, "channel": c.name, **c.summary} for i, c in enumerate(self.ranked())]
+
+    def to_dict(self) -> dict:
+        return {"source": self.source, "stream": self.stream, "duration_s": self.duration_s, "fs": self.fs,
+                "params": self.params, "vetoes": self.vetoes, "notes": self.notes, "table": self.table(),
+                "channels": [asdict(c) for c in self.channels]}
+
+
+# ---------------------------------------------------------------------------
+# per-channel signals and measures
+# ---------------------------------------------------------------------------
+
+def _robust_z(x: np.ndarray) -> np.ndarray:
+    c = float(np.median(x))
+    s = float(1.4826 * np.median(np.abs(x - c))) or float(np.std(x)) or 1.0
+    return (x - c) / s
+
+
+def nss_row(x: np.ndarray, fs: float, p: ScreenParams) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(band-passed, smoothed squared, NSS) of one decimated channel."""
+    xr = remove_line(x, fs, p.line_hz, p.low_hz, p.high_hz) if p.line_hz else x
+    filt = bandpass(xr, fs, p.low_hz, p.high_hz, order=int(p.order))
+    sq = filt ** 2
+    win = int(round(p.smooth_ms / 1000.0 * fs))
+    if win > 1:
+        sq = moving_average(sq, win)
+    sd = float(sq.std()) or 1.0
+    return filt, sq, (sq - float(sq.mean())) / sd
+
+
+def _power(x: np.ndarray, fs: float, band: tuple[float, float], p: ScreenParams) -> np.ndarray | None:
+    if band[0] >= fs / 2.5:                 # above what the decimation kept
+        return None
+    hi = min(band[1], fs / 2.5)
+    y = remove_line(x, fs, p.line_hz, band[0], hi) if p.line_hz else x
+    y = bandpass(y, fs, band[0], hi, order=3) ** 2
+    win = int(round(p.smooth_ms / 1000.0 * fs))
+    return moving_average(y, win) if win > 1 else y
+
+
+def event_frequency(wide: np.ndarray, t: np.ndarray, a: int, b: int, k: int, fs: float) -> float:
+    """Frequency from zero crossings of the wide-band signal over the event (at least ±15 ms around the peak)."""
+    h = int(round(0.015 * fs))
+    lo, hi = max(min(a, k - h), 0), min(max(b, k + h + 1), wide.size)
+    s = np.signbit(wide[lo:hi])
+    zc = np.flatnonzero(s[1:] != s[:-1])
+    if zc.size < 3:
+        return float("nan")
+    return float((zc.size - 1) / (2.0 * (t[lo + zc[-1]] - t[lo + zc[0]])))
+
+
+def _sw_at(lfpz: np.ndarray, k: np.ndarray, h: int) -> np.ndarray:
+    """Signed z of the largest |deflection| within ±h samples of each index in k."""
+    out = np.empty(k.size)
+    for i, c in enumerate(k):
+        seg = lfpz[max(c - h, 0):c + h + 1]
+        out[i] = seg[int(np.argmax(np.abs(seg)))] if seg.size else np.nan
+    return out
+
+
+def _chance_points(n: int, cand: list[dict], t: np.ndarray, rng: np.random.Generator, guard_s: float = 0.2) -> np.ndarray:
+    if not t.size:
+        return np.zeros(0, int)
+    k = rng.integers(0, t.size, size=n * 2)
+    if cand:
+        s = np.array([e["start"] for e in cand]) - guard_s
+        e = np.array([e["end"] for e in cand]) + guard_s
+        tk = t[k]
+        j = np.searchsorted(s, tk, "right") - 1
+        inside = (j >= 0) & (tk <= e[np.clip(j, 0, None)])
+        k = k[~inside]
+    return k[:n]
+
+
+def binom_sf(k: int, n: int, p: float) -> float:
+    """P(X >= k), X ~ Binomial(n, p)."""
+    if n <= 0 or k <= 0:
+        return 1.0
+    try:
+        from scipy.stats import binom
+        return float(binom.sf(k - 1, n, p))
+    except ImportError:                      # pragma: no cover - scipy is a dependency
+        return float(sum(math.comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(k, n + 1)))
+
+
+def _channel_events(name: str, x: np.ndarray, t: np.ndarray, fs: float, p: ScreenParams,
+                    rng: np.random.Generator) -> tuple[list[dict], list[dict], dict]:
+    """Candidates on one channel with every per-event measure; ``ctx`` keeps what the averages need."""
+    filt, sq, nss = nss_row(x, fs, p)
+    kept, rejected = nss_events(nss, t, p.low_sd, p.high_sd, p.min_ms, p.max_ms, p.merge_ms)
+    fb = (p.freq_band[0], min(p.freq_band[1], fs / 2.5))
+    wide = bandpass(remove_line(x, fs, p.line_hz, *fb) if p.line_hz else x, fs, fb[0], fb[1], order=3)
+    lfp = bandpass(x, fs, p.sw_band[0], p.sw_band[1], order=3)
+    lfpz = _robust_z(lfp)
+    hf = _power(x, fs, p.hf_band, p)
+    sq_base = float(np.median(sq)) or 1e-12
+    hf_base = float(np.median(hf)) if hf is not None else 0.0
+    h_sw = int(round(p.sw_win_ms / 1000.0 * fs))
+    h_ex = int(round(p.example_ms / 1000.0 * fs))
+    allc = sorted(kept + rejected, key=lambda e: e["start"])
+    for e in allc:
+        a = int(np.searchsorted(t, e["start"]))
+        b = int(np.searchsorted(t, e["end"], "right"))
+        k = int(np.searchsorted(t, e["peak"]))
+        b = max(b, a + 1)
+        e["channel"] = name
+        e["freq_hz"] = event_frequency(wide, t, a, b, k, fs)
+        e["amp_uV"] = float(np.max(np.abs(filt[a:b])))
+        band_fold = float(sq[a:b].mean()) / sq_base
+        e["band_fold"] = band_fold
+        if hf is not None and hf_base > 0:
+            e["hf_fold"] = float(hf[a:b].mean()) / hf_base
+            e["narrow"] = band_fold / max(e["hf_fold"], 1e-12)
+        else:
+            e["hf_fold"] = e["narrow"] = float("nan")
+        e["sw_z"] = float(_sw_at(lfpz, np.array([k]), h_sw)[0])
+        e["line_frac"] = line_fraction(x, k, fs, p.low_hz, p.high_hz, p.line_hz) if p.line_hz else 0.0
+        e["_k"] = k
+        e["_snip"] = (_snip(x, k, h_ex), _snip(filt, k, h_ex), _snip(lfp, k, h_ex))
+    chance = _sw_at(lfpz, _chance_points(p.n_chance, allc, t, rng), h_sw)
+    kept = [e for e in allc if "reason" not in e]
+    rejected = [e for e in allc if "reason" in e]
+    return kept, rejected, {"chance_abs": np.abs(chance)}
+
+
+def _apply_vetoes(kept: list[dict], rejected: list[dict], p: ScreenParams, noise=None, motion=None):
+    still = []
+    for e in kept:
+        reason = None
+        if p.narrow_min and np.isfinite(e["narrow"]) and e["narrow"] < p.narrow_min:
+            reason = "broadband"
+        elif p.line_hz and e["line_frac"] > p.line_max:
+            reason = "line_noise"
+        if reason is None and noise is not None:
+            nt, nz = noise
+            a, b = np.searchsorted(nt, [e["start"], e["end"]])
+            e["noise_sd"] = float(np.max(nz[a:max(b, a + 1)]))
+            if e["noise_sd"] >= p.noise_sd:
+                reason = "reference"
+        if reason is None and motion is not None:
+            mt, mv = motion
+            e["move_z"] = float(np.max(np.interp([e["start"], e["peak"], e["end"]], mt, mv)))
+            if e["move_z"] > p.move_z:
+                reason = "movement"
+        if reason:
+            rejected.append({**e, "reason": reason})
+        else:
+            still.append(e)
+    rejected.sort(key=lambda e: e["start"])
+    return still, rejected
+
+
+def _snip(y: np.ndarray, k: int, h: int) -> np.ndarray | None:
+    if k - h < 0 or k + h + 1 > y.size:
+        return None
+    return y[k - h:k + h + 1].astype(np.float32)        # a copy, so the session arrays can be freed
+
+
+def _summarise(ch: ChannelScreen, ctx: dict, fs: float, duration_s: float, p: ScreenParams) -> None:
+    kept = ch.events
+    n = len(kept)
+    reasons: dict[str, int] = {}
+    for e in ch.rejected:
+        reasons[e["reason"]] = reasons.get(e["reason"], 0) + 1
+    chance = float(np.mean(ctx["chance_abs"] > p.sw_z)) if ctx["chance_abs"].size else float("nan")
+    swz = np.array([e["sw_z"] for e in kept])
+    has_sw = np.abs(swz) > p.sw_z
+    n_sw = int(has_sw.sum())
+    pos, neg = int((swz[has_sw] > 0).sum()), int((swz[has_sw] < 0).sum())
+    pol = "+" if pos >= neg else "-"
+    pol_cons = max(pos, neg) / n_sw if n_sw else float("nan")
+    med = lambda k: float(np.nanmedian([e[k] for e in kept])) if n else float("nan")
+    # triggered averages on the event peaks
+    h = int(round(p.example_ms / 1000.0 * fs))
+    snips = {k: [e["_snip"][i] for e in kept if e["_snip"][i] is not None] for i, k in enumerate(("x", "filt", "lfp"))}
+    lag_ms = (np.arange(-h, h + 1) / fs * 1000.0)
+    avg = {"lag_ms": lag_ms.round(3).tolist(), "n": len(snips["x"])}
+    sw_mean = float("nan")
+    if snips["x"]:
+        for k in ("x", "lfp"):
+            S = np.array(snips[k])
+            avg[f"{k}_mean"] = S.mean(0).round(3).tolist()
+            avg[f"{k}_sd"] = S.std(0).round(3).tolist()
+        m = np.array(avg["lfp_mean"])
+        w = np.abs(lag_ms) <= p.sw_win_ms
+        sw_mean = float(m[w][int(np.argmax(np.abs(m[w])))])
+    ch.average = avg
+    # examples: the largest kept events
+    for e in sorted(kept, key=lambda e: -e["score"])[:p.n_examples]:
+        sx, sf = e["_snip"][0], e["_snip"][1]
+        if sx is not None:
+            ch.examples.append({"peak": e["peak"], "score": e["score"], "x": sx.round(2).tolist(),
+                                "ripple": sf.round(2).tolist()})
+    sw_frac = n_sw / n if n else float("nan")
+    ch.summary = {
+        "n_kept": n, "n_candidates": n + len(ch.rejected), "rejected": reasons,
+        "rate_per_min": n / (duration_s / 60.0) if duration_s > 0 else float("nan"),
+        "freq_hz": med("freq_hz"), "duration_ms": med("duration") * 1000.0 if n else float("nan"),
+        "amp_uV": med("amp_uV"), "narrow": med("narrow"), "shared": med("shared"),
+        "sw_frac": sw_frac, "sw_chance": chance,
+        "sw_p": binom_sf(n_sw, n, chance) if n and np.isfinite(chance) else float("nan"),
+        "sw_polarity": pol if n_sw else "", "sw_polarity_frac": pol_cons, "sw_mean_uV": sw_mean,
+        "sw_excess_per_min": (n * (sw_frac - chance)) / (duration_s / 60.0) if n and duration_s > 0 else 0.0,
+    }
+    ch.summary["verdict"] = verdict(ch.summary, p)
+    for e in kept + ch.rejected:
+        e.pop("_k", None)
+        e.pop("_snip", None)
+
+
+def verdict(s: dict, p: ScreenParams) -> str:
+    """``likely``: at least ``min_events`` kept events, sharp waves more often than chance
+    (p < ``p_likely`` and at least twice the chance rate), one polarity for ≥ ``polarity_min`` of
+    them, and a median frequency inside ``freq_range``. ``possible``: at least half that many events
+    and p < ``p_possible``. ``unlikely`` otherwise; ``no events`` when nothing survived."""
+    n = s["n_kept"]
+    if n == 0:
+        return "no events"
+    p_sw = s["sw_p"] if np.isfinite(s["sw_p"]) else 1.0
+    if (n >= p.min_events and p_sw < p.p_likely and s["sw_frac"] >= 2 * s["sw_chance"]
+            and (s["sw_polarity_frac"] or 0) >= p.polarity_min
+            and p.freq_range[0] <= (s["freq_hz"] if np.isfinite(s["freq_hz"]) else 0) <= p.freq_range[1]):
+        return "likely"
+    if n >= max(1, p.min_events // 2) and p_sw < p.p_possible:
+        return "possible"
+    return "unlikely"
+
+
+def rank_key(c: ChannelScreen):
+    s = c.summary
+    return (VERDICTS.index(s.get("verdict", "no events")), -(s.get("sw_excess_per_min") or 0.0), c.index)
+
+
+def _mark_shared(chans: list[ChannelScreen], p: ScreenParams) -> None:
+    """``shared``: the share of the other channels with a candidate within ``coincide_ms`` of the event."""
+    tol = p.coincide_ms / 1000.0
+    spans = []
+    for c in chans:
+        allc = sorted(c.events + c.rejected, key=lambda e: e["start"])
+        spans.append((np.array([e["start"] for e in allc]), np.array([e["end"] for e in allc])))
+    others = max(len(chans) - 1, 1)
+    for i, c in enumerate(chans):
+        for e in c.events + c.rejected:
+            hits = 0
+            for j, (s, en) in enumerate(spans):
+                if j == i or not s.size:
+                    continue
+                k = np.searchsorted(s, e["end"] + tol, "right")       # candidates starting before our end
+                if k and np.any(en[:k] >= e["start"] - tol):
+                    hits += 1
+            e["shared"] = hits / others
+
+
+# ---------------------------------------------------------------------------
+# the screen
+# ---------------------------------------------------------------------------
+
+def default_channels(ts: TimeSeries) -> list[str]:
+    """Electrode channels (kind ``headstage``), else every channel that is not aux."""
+    return ts.headstage_channels() or [n for n, k in zip(ts.names, ts.kinds()) if k != "aux"] or list(ts.names)
+
+
+def _motion(ts: TimeSeries, p: ScreenParams):
+    if not p.aux:
+        return None, "off"
+    if p.aux == "auto":
+        if not ts.aux_channels():
+            return None, "no aux channels"
+        mz = motion_z(ts, 1.0, 0.5)
+    else:
+        names = [p.aux] if isinstance(p.aux, str) else list(p.aux)
+        from .detect import motion_signal, zscore
+        ms = motion_signal(ts, 1.0, 0.5, channels=names)
+        mz = None if ms is None else (ms[0], zscore(ms[1], robust=True)[0], {})
+    if mz is None:
+        return None, "no aux channels"
+    return (mz[0], mz[1]), "on"
+
+
+def screen(ts: TimeSeries, channels: list[str] | None = None, params: ScreenParams | None = None,
+           progress: Callable[[float, str], None] | None = None, **overrides) -> ScreenResult:
+    """Screen ``channels`` (default: every electrode) one at a time. Keyword overrides set
+    :class:`ScreenParams` fields, e.g. ``screen(ts, noise_channel="A_CH28", line_hz=50)``."""
+    p = params or ScreenParams()
+    if overrides:
+        p = ScreenParams(**{**asdict(p), **overrides})
+    if not ts.fs:
+        raise ValueError("the recording has no sample rate")
+    names = list(channels) if channels else default_channels(ts)
+    missing = [n for n in names if n not in ts.names]
+    if missing:
+        raise ValueError(f"not in the recording: {missing}")
+    notes: list[str] = []
+    rng = np.random.default_rng(p.seed)
+    duration = float(ts.duration)
+    if p.rate_hz > ts.fs:
+        notes.append(f"recording is {ts.fs:g} Hz, below rate_hz {p.rate_hz:g}: used as it is")
+    if p.high_hz >= min(ts.fs, p.rate_hz) / 2.5:
+        raise ValueError(f"ripple band up to {p.high_hz:g} Hz needs a sample rate above {2.5 * p.high_hz:g} Hz")
+
+    vetoes = {"duration": "on", "broadband": "on" if p.narrow_min else "off",
+              "line_noise": "on" if p.line_hz and p.line_max < 1 else "off",
+              "reference": "off", "movement": "off", "global": "on" if p.global_frac else "off"}
+    noise = None
+    if p.noise_channel:
+        if p.noise_channel not in ts.names:
+            raise ValueError(f"noise channel {p.noise_channel!r} is not in the recording")
+        nt, X, fsd = decimated(ts, [p.noise_channel], p.rate_hz)
+        noise = (nt, nss_row(np.asarray(X[0], float), fsd, p)[2])
+        vetoes["reference"] = f"on ({p.noise_channel})"
+    motion, vetoes["movement"] = _motion(ts, p)
+    if motion is None and p.aux:
+        notes.append("no accelerometer / aux channels: movement veto not applied")
+
+    out: list[ChannelScreen] = []
+    ctxs: dict[str, dict] = {}
+    fsd = float(ts.fs)
+    for b0 in range(0, len(names), max(1, p.batch)):
+        group = names[b0:b0 + p.batch]
+        if progress:
+            progress(b0 / len(names), f"channels {b0 + 1}-{b0 + len(group)} of {len(names)}")
+        t, X, fsd = decimated(ts, group, p.rate_hz)
+        for j, name in enumerate(group):
+            x = np.asarray(X[j], dtype=float)
+            kept, rejected, ctx = _channel_events(name, x, t, fsd, p, rng)
+            nv = noise if name != p.noise_channel else None
+            kept, rejected = _apply_vetoes(kept, rejected, p, nv, motion)
+            ch = ChannelScreen(name, ts.index(name), kept, rejected)
+            out.append(ch)
+            ctxs[name] = ctx                 # the chance distribution; snippets ride on the events
+    _mark_shared(out, p)
+    if p.global_frac:
+        for ch in out:
+            still = []
+            for e in ch.events:
+                if e["shared"] >= p.global_frac:
+                    ch.rejected.append({**e, "reason": "global"})
+                else:
+                    still.append(e)
+            ch.events = still
+            ch.rejected.sort(key=lambda e: e["start"])
+    for ch in out:
+        _summarise(ch, ctxs.pop(ch.name), fsd, duration, p)
+    if progress:
+        progress(1.0, "done")
+    return ScreenResult(source=str(ts.source), stream=ts.stream, duration_s=duration, fs=float(ts.fs),
+                        params=_jsonable(asdict(p)), channels=out, vetoes=vetoes, notes=notes)
+
+
+def _jsonable(d):
+    if isinstance(d, dict):
+        return {k: _jsonable(v) for k, v in d.items()}
+    if isinstance(d, (list, tuple)):
+        return [_jsonable(v) for v in d]
+    if isinstance(d, float) and not math.isfinite(d):
+        return None
+    if isinstance(d, np.generic):
+        return _jsonable(d.item())
+    return d
+
+
+# ---------------------------------------------------------------------------
+# output
+# ---------------------------------------------------------------------------
+
+TABLE_COLUMNS = ["rank", "channel", "verdict", "n_kept", "rate_per_min", "freq_hz", "duration_ms", "amp_uV",
+                 "sw_frac", "sw_chance", "sw_p", "sw_polarity", "sw_polarity_frac", "sw_mean_uV", "narrow",
+                 "shared", "n_candidates", "rejected"]
+
+
+def _fmt(v) -> str:
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            return "–"
+        return f"{v:.2g}" if abs(v) < 0.01 and v else f"{v:.3g}" if abs(v) < 100 else f"{v:.0f}"
+    if isinstance(v, dict):
+        return " ".join(f"{k}:{n}" for k, n in v.items()) or "–"
+    return str(v)
+
+
+def format_table(res: ScreenResult, top: int | None = None) -> str:
+    rows = res.table()[:top] if top else res.table()
+    cols = TABLE_COLUMNS
+    cells = [[_fmt(r.get(c, "")) for c in cols] for r in rows]
+    w = [max(len(c), *(len(r[i]) for r in cells)) if cells else len(c) for i, c in enumerate(cols)]
+    line = lambda r: "  ".join(s.ljust(w[i]) for i, s in enumerate(r))
+    return "\n".join([line(cols)] + [line(r) for r in cells])
+
+
+def write_tables(res: ScreenResult, out_dir: str | Path) -> dict[str, Path]:
+    """``channels.csv`` (ranked summary), ``events.csv`` (every candidate with its measures) and ``screen.json``."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = {"channels": out_dir / "channels.csv", "events": out_dir / "events.csv", "json": out_dir / "screen.json"}
+    with open(paths["channels"], "w", newline="") as f:
+        w = csv.DictWriter(f, TABLE_COLUMNS, extrasaction="ignore")
+        w.writeheader()
+        for r in res.table():
+            w.writerow({**r, "rejected": " ".join(f"{k}:{n}" for k, n in r["rejected"].items())})
+    ev_cols = ["channel", "start", "peak", "end", "duration", "score", "freq_hz", "amp_uV", "sw_z", "narrow",
+               "band_fold", "hf_fold", "line_frac", "shared", "noise_sd", "move_z", "reason"]
+    with open(paths["events"], "w", newline="") as f:
+        w = csv.DictWriter(f, ev_cols, extrasaction="ignore")
+        w.writeheader()
+        for c in res.channels:
+            for e in sorted(c.events + c.rejected, key=lambda e: e["start"]):
+                w.writerow({**e, "reason": e.get("reason", "")})
+    paths["json"].write_text(json.dumps(_jsonable(res.to_dict())))
+    return paths
+
+
+VERDICT_COLOURS = {"likely": "#1b9e77", "possible": "#d95f02", "unlikely": "#9e9e9e", "no events": "#d0d0d0"}
+
+
+def write_report(res: ScreenResult, out_dir: str | Path, title: str | None = None, detail: int = 8) -> Path:
+    """Tables plus an ``index.html``: the ranked table, a per-channel overview, and for the ``detail``
+    best-ranked channels (and every ``likely`` one) the triggered averages, example events and the
+    distributions of frequency and sharp-wave z."""
+    from .report import Report
+    out_dir = Path(out_dir)
+    write_tables(res, out_dir)
+    rep = Report(title or f"SWR channel screen · {Path(res.source).name or res.source}", out_dir,
+                 params={**res.params, "_source": res.source, "stream": res.stream,
+                         "duration_s": round(res.duration_s, 1), "vetoes": res.vetoes})
+    counts = {v: sum(c.summary["verdict"] == v for c in res.channels) for v in VERDICTS}
+    rep.section("Verdict", " · ".join(f"{v}: {n}" for v, n in counts.items() if n)
+                + (" — " + "; ".join(res.notes) if res.notes else ""))
+    rows = [{c: _fmt(r.get(c, "")) for c in TABLE_COLUMNS} for r in res.table()]
+    rep.table(rows, caption="Channels ranked by verdict, then by the rate of events carrying a sharp wave "
+                            "above chance. channels.csv / events.csv hold the numbers.", title="Ranked channels")
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        rep.text("matplotlib is not installed: no figures (install the 'plots' extra).")
+        return rep.write()
+    rep.figure(_overview_figure(res, plt), "overview",
+               caption="Per channel in recorded order: kept events per minute (bar colour = verdict), share of "
+                       "events with a sharp wave against chance, and median event frequency.", title="Overview")
+    plt.close("all")
+    ranked = res.ranked()
+    show = [c for c in ranked if c.summary["verdict"] == "likely"]
+    show += [c for c in ranked[:detail] if c not in show and c.summary["n_kept"]]
+    rep.section("Channels", "Best-ranked channels: triggered averages, the largest events and their measures.")
+    for c in show:
+        fig = _channel_figure(c, res, plt)
+        s = c.summary
+        rep.figure(fig, f"ch_{c.name}", title=f"{c.name} · {s['verdict']}",
+                   caption=f"{s['n_kept']} events ({_fmt(s['rate_per_min'])}/min), {_fmt(s['freq_hz'])} Hz, "
+                           f"{_fmt(s['duration_ms'])} ms; sharp wave in {_fmt(100 * s['sw_frac'])} % vs "
+                           f"{_fmt(100 * s['sw_chance'])} % by chance (p = {_fmt(s['sw_p'])}), polarity "
+                           f"{s['sw_polarity'] or '–'} ({_fmt(100 * (s['sw_polarity_frac'] or 0))} %).")
+        plt.close(fig)
+    return rep.write()
+
+
+def _overview_figure(res: ScreenResult, plt):
+    chans = sorted(res.channels, key=lambda c: c.index)
+    x = np.arange(len(chans))
+    names = [c.name for c in chans]
+    fig, ax = plt.subplots(3, 1, figsize=(max(8, 0.32 * len(chans) + 2), 7.5), sharex=True)
+    ax[0].bar(x, [c.summary["rate_per_min"] for c in chans],
+              color=[VERDICT_COLOURS[c.summary["verdict"]] for c in chans])
+    ax[0].set_ylabel("events / min")
+    for v, col in VERDICT_COLOURS.items():
+        ax[0].bar([], [], color=col, label=v)
+    ax[0].legend(fontsize=8, ncol=4, frameon=False)
+    ax[1].bar(x, [100 * (c.summary["sw_frac"] if np.isfinite(c.summary["sw_frac"]) else 0) for c in chans],
+              color="#4c72b0", label="events with sharp wave")
+    ax[1].plot(x, [100 * c.summary["sw_chance"] for c in chans], "k_", ms=12, mew=2, label="chance")
+    ax[1].set_ylabel("sharp wave %")
+    ax[1].legend(fontsize=8, frameon=False)
+    ax[2].plot(x, [c.summary["freq_hz"] for c in chans], "o", color="#55a868")
+    ax[2].axhspan(*res.params["freq_range"], color="#55a868", alpha=0.08)
+    ax[2].set_ylabel("median freq (Hz)")
+    ax[2].set_xticks(x, names, rotation=90, fontsize=7)
+    fig.tight_layout()
+    return fig
+
+
+def _channel_figure(c: ChannelScreen, res: ScreenResult, plt):
+    ne = len(c.examples)
+    fig = plt.figure(figsize=(12, 6.5))
+    gs = fig.add_gridspec(2, max(ne, 3) + 3)
+    av = c.average
+    lag = np.array(av.get("lag_ms", []))
+    a0 = fig.add_subplot(gs[0, :3])
+    if "x_mean" in av:
+        m, sd = np.array(av["x_mean"]), np.array(av["x_sd"])
+        a0.fill_between(lag, m - sd, m + sd, color="#999", alpha=0.25, lw=0)
+        a0.plot(lag, m, color="k", lw=0.8, label="wideband")
+        a0.plot(lag, av["lfp_mean"], color="#c44e52", lw=1.5, label=f"{res.params['sw_band'][0]:g}–{res.params['sw_band'][1]:g} Hz")
+        a0.legend(fontsize=7, frameon=False)
+    a0.set_title(f"average of {av.get('n', 0)} events", fontsize=9)
+    a0.set_xlabel("ms from ripple peak")
+    a0.set_ylabel("µV")
+    a1 = fig.add_subplot(gs[0, 3:5])
+    f = [e["freq_hz"] for e in c.events if np.isfinite(e["freq_hz"])]
+    a1.hist(f, bins=np.arange(80, 305, 10), color="#55a868")
+    a1.set_xlabel("event frequency (Hz)")
+    a1.set_title("frequency", fontsize=9)
+    a2 = fig.add_subplot(gs[0, 5:])
+    z = [e["sw_z"] for e in c.events]
+    a2.hist(z, bins=np.linspace(-8, 8, 33), color="#4c72b0")
+    for s in (-1, 1):
+        a2.axvline(s * res.params["sw_z"], color="k", ls=":", lw=0.8)
+    a2.set_xlabel("sharp-wave z at event")
+    a2.set_title("sharp wave", fontsize=9)
+    for i, ex in enumerate(c.examples):
+        a = fig.add_subplot(gs[1, i])
+        lx = np.arange(len(ex["x"])) - len(ex["x"]) // 2
+        lx = lx / (len(ex["x"]) // 2 or 1) * res.params["example_ms"]
+        a.plot(lx, ex["x"], color="k", lw=0.6)
+        a.plot(lx, np.array(ex["ripple"]) - 3 * np.std(ex["x"]), color="#dd8452", lw=0.6)
+        a.set_title(f"{ex['peak']:.2f} s · {ex['score']:.0f} SD", fontsize=7)
+        a.set_yticks([])
+        a.tick_params(labelsize=6)
+    fig.suptitle(f"{c.name}  ·  {c.summary['verdict']}", fontsize=11)
+    fig.tight_layout()
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# command line
+# ---------------------------------------------------------------------------
+
+def find_recordings(folder: Path) -> list[Path]:
+    """Every Open Ephys recording folder (holding ``structure.oebin``) under ``folder``, sorted."""
+    return sorted({p.parent for p in folder.rglob("structure.oebin")})
+
+
+def pick_stream(rec: Path, prefer: str | None = None) -> str | None:
+    """``prefer`` when given; else the first broadband stream with samples; else the first non-empty one."""
+    if prefer:
+        return prefer
+    meta = json.loads((rec / "structure.oebin").read_text())
+    conts = meta.get("continuous", [])
+    def nonempty(c):
+        d = rec / "continuous" / c["folder_name"] / "continuous.dat"
+        return d.exists() and d.stat().st_size > 0
+    ok = [c for c in conts if nonempty(c)]
+    broad = [c for c in ok if "broadband" in c["folder_name"].lower()]
+    pick = (broad or ok or conts or [{}])[0]
+    return pick.get("folder_name")
+
+
+def _resolve(path: str) -> Path:
+    p = Path(path).expanduser()
+    if p.exists():
+        return p
+    from .paths import data
+    return data(path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="ephys-swr-screen",
+                                 description="Screen every channel for sharp-wave ripples, no probe map needed.")
+    ap.add_argument("path", help="a recording, a file (.npy/.npz/.csv), or a folder of recordings; "
+                                 "relative paths are tried under the data root too")
+    ap.add_argument("--stream", help="Open Ephys stream (default: the broadband stream)")
+    ap.add_argument("--channels", help="comma list (default: every electrode channel)")
+    ap.add_argument("--fs", type=float, help="sample rate, for .npy input")
+    ap.add_argument("--out", help="output folder (default: <recording>/dataanalyzer/[<stream>/]swr_screen)")
+    ap.add_argument("--band", default="120,200", help="ripple band, Hz (default 120,200)")
+    ap.add_argument("--high-sd", type=float, default=5.0)
+    ap.add_argument("--low-sd", type=float, default=2.0)
+    ap.add_argument("--line-hz", type=float, default=60.0, help="mains frequency to notch in band; 0 = off")
+    ap.add_argument("--noise-channel", help="a contact without ripples, for the reference veto")
+    ap.add_argument("--aux", default="auto", help="aux channels for the movement veto: auto, none, or a comma list")
+    ap.add_argument("--narrow-min", type=float, default=3.0, help="broadband veto; 0 = off")
+    ap.add_argument("--global-frac", type=float, help="reject events co-detected on at least this share of channels")
+    ap.add_argument("--min-s", type=float, default=0.0, help="skip recordings shorter than this")
+    ap.add_argument("--detail", type=int, default=8, help="channels drawn in detail in the report")
+    ap.add_argument("--no-report", action="store_true", help="tables only, no figures")
+    a = ap.parse_args(argv)
+    from . import io
+    root = _resolve(a.path)
+    recs = [root] if root.is_file() or (root / "structure.oebin").exists() else find_recordings(root)
+    if root.is_dir() and not recs:
+        print(f"no recordings under {root}", file=sys.stderr)
+        return 1
+    lo, hi = (float(v) for v in a.band.split(","))
+    aux = None if a.aux == "none" else "auto" if a.aux == "auto" else a.aux.split(",")
+    params = ScreenParams(low_hz=lo, high_hz=hi, high_sd=a.high_sd, low_sd=a.low_sd, line_hz=a.line_hz,
+                          noise_channel=a.noise_channel, aux=aux, narrow_min=a.narrow_min, global_frac=a.global_frac)
+    summary = []
+    for rec in recs:
+        try:
+            ts = io.load(rec, fs=a.fs) if rec.is_file() else io.load(rec, stream=pick_stream(rec, a.stream))
+        except Exception as exc:              # noqa: BLE001 - report and carry on with the others
+            print(f"skip {rec}: {exc}", file=sys.stderr)
+            continue
+        if ts.duration < a.min_s:
+            print(f"skip {rec}: {ts.duration:.0f} s")
+            continue
+        chans = a.channels.split(",") if a.channels else None
+        print(f"\n== {rec}  [{ts.stream or ts.source}]  {ts.duration:.0f} s, {len(chans or default_channels(ts))} channels")
+        res = screen(ts, chans, params)
+        from .detect import results_dir
+        if a.out:
+            out = Path(a.out) / rec.relative_to(root) if len(recs) > 1 else Path(a.out)
+        else:
+            out = results_dir(ts, "swr_screen")
+        if a.no_report:
+            write_tables(res, out)
+        else:
+            write_report(res, out, detail=a.detail)
+        print(format_table(res, top=12))
+        print(f"-> {out}")
+        for r in res.table():
+            summary.append({"recording": str(rec), **{k: r[k] for k in TABLE_COLUMNS if k != "rejected"}})
+    if len(recs) > 1 and a.out and summary:
+        p = Path(a.out) / "all_recordings.csv"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "w", newline="") as f:
+            w = csv.DictWriter(f, list(summary[0]))
+            w.writeheader()
+            w.writerows(summary)
+        print(f"\nall recordings -> {p}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
