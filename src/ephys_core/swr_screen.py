@@ -698,12 +698,12 @@ def write_review_pages(res: ScreenResult, out_dir: str | Path, include_rejected:
         t_ms = (np.arange(n_s) - n_s // 2) / fs * 1000.0
         panels = [
             Panel(f"{c.name} wideband", t_ms, S[:, 0:1], [c.name], kind="rows", units="µV", height=200,
-                  colors=["#1d1d1b"]),
+                  colors=["#7f8a99"]),                 # mid slate: readable on the light and the dark theme
             Panel(f"ripple band {p['low_hz']:g}–{p['high_hz']:g} Hz", t_ms, S[:, 1:2], ["ripple"], kind="rows",
                   units="µV", height=130, colors=["#d9661f"]),
             Panel(f"{p['sw_band'][0]:g}–{p['sw_band'][1]:g} Hz (sharp wave)", t_ms, S[:, 2:3], ["sharp wave"],
                   kind="rows", units="µV", height=130, colors=["#c0392b"]),
-            Panel("normalised squared signal", t_ms, S[:, 3:4], ["NSS"], kind="rows", units="SD", height=110,
+            Panel("normalised squared signal", t_ms, S[:, 3:4], ["NSS"], kind="lines", units="SD", height=110,
                   colors=["#2f6fb0"], hlines={f"{p['high_sd']:g} SD": p["high_sd"], f"{p['low_sd']:g} SD": p["low_sd"]}),
         ]
         events = [{"t": e["peak"], "status": e.get("reason", "kept"),
