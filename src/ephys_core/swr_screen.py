@@ -16,8 +16,10 @@ its own with the standard single-channel ripple detector (the normalised squared
   than chance. The sign of a sharp wave depends on where the contact is (positive above
   radiatum, negative in it), so ``sw_polarity`` reports the majority sign and how consistent it is;
   a real ripple channel has one polarity.
-* **triggered average** — the wideband and 2–40 Hz LFP averaged on the event peaks; a sharp wave
-  shows up as a slow deflection under the ripple (``sw_mean_uV``).
+* **individual events, not averages** — every event keeps a ±``example_ms`` snippet of the wideband,
+  ripple-band and 2–40 Hz signals, and :func:`write_browser` writes ``browse.html``, a self-contained
+  page to step through them channel by channel (kept and rejected, with every measure).
+  ``sw_uV`` is the median per-event sharp-wave deflection in µV.
 * **narrow band** — how much more the ripple band rises during the event than 300–450 Hz does
   (``narrow``). Muscle and connector noise are broadband (≈1); a ripple is not, even with the
   spikes riding on it.
@@ -52,7 +54,7 @@ import csv
 import json
 import math
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Callable
 
@@ -106,8 +108,10 @@ class ScreenParams:
     shared_max: float = 0.8                # events on nearly every channel at once are common-mode; 1 = off
     # output
     batch: int = 8                         # channels decimated per pass over the file
-    n_examples: int = 6
-    example_ms: float = 150.0
+    n_examples: int = 6                    # largest events drawn in each channel's report figure
+    example_ms: float = 250.0              # half-width of the snippet kept for every event
+    max_browse: int = 400                  # kept events per channel in browse.html (largest first if more)
+    max_browse_rejected: int = 150
     seed: int = 0
 
 
@@ -118,8 +122,7 @@ class ChannelScreen:
     events: list[dict] = field(default_factory=list)
     rejected: list[dict] = field(default_factory=list)
     summary: dict = field(default_factory=dict)
-    average: dict = field(default_factory=dict)     # triggered averages on the kept events
-    examples: list[dict] = field(default_factory=list)
+    snippets: dict = field(default_factory=dict, repr=False)   # peak time -> (wideband, ripple, 2-40 Hz), float32
 
 
 @dataclass
@@ -142,7 +145,8 @@ class ScreenResult:
     def to_dict(self) -> dict:
         return {"source": self.source, "stream": self.stream, "duration_s": self.duration_s, "fs": self.fs,
                 "params": self.params, "vetoes": self.vetoes, "notes": self.notes, "table": self.table(),
-                "channels": [asdict(c) for c in self.channels]}
+                "channels": [{f.name: getattr(c, f.name) for f in fields(c) if f.name != "snippets"}
+                             for c in self.channels]}
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +228,7 @@ def binom_sf(k: int, n: int, p: float) -> float:
 
 def _channel_events(name: str, x: np.ndarray, t: np.ndarray, fs: float, p: ScreenParams,
                     rng: np.random.Generator) -> tuple[list[dict], list[dict], dict]:
-    """Candidates on one channel with every per-event measure; ``ctx`` keeps what the averages need."""
+    """Candidates on one channel with every per-event measure and its snippet (``_snip``)."""
     filt, sq, nss = nss_row(x, fs, p)
     kept, rejected = nss_events(nss, t, p.low_sd, p.high_sd, p.min_ms, p.max_ms, p.merge_ms)
     fb = (p.freq_band[0], min(p.freq_band[1], fs / 2.5))
@@ -253,6 +257,8 @@ def _channel_events(name: str, x: np.ndarray, t: np.ndarray, fs: float, p: Scree
         else:
             e["hf_fold"] = e["narrow"] = float("nan")
         e["sw_z"] = float(_sw_at(lfpz, np.array([k]), h_sw)[0])
+        seg = lfp[max(k - h_sw, 0):k + h_sw + 1]
+        e["sw_uV"] = float(seg[int(np.argmax(np.abs(seg)))]) if seg.size else float("nan")
         e["line_frac"] = line_fraction(x, k, fs, p.low_hz, p.high_hz, p.line_hz) if p.line_hz else 0.0
         e["_k"] = k
         e["_snip"] = (_snip(x, k, h_ex), _snip(filt, k, h_ex), _snip(lfp, k, h_ex))
@@ -309,27 +315,11 @@ def _summarise(ch: ChannelScreen, ctx: dict, fs: float, duration_s: float, p: Sc
     pol = "+" if pos >= neg else "-"
     pol_cons = max(pos, neg) / n_sw if n_sw else float("nan")
     med = lambda k: float(np.nanmedian([e[k] for e in kept])) if n else float("nan")
-    # triggered averages on the event peaks
-    h = int(round(p.example_ms / 1000.0 * fs))
-    snips = {k: [e["_snip"][i] for e in kept if e["_snip"][i] is not None] for i, k in enumerate(("x", "filt", "lfp"))}
-    lag_ms = (np.arange(-h, h + 1) / fs * 1000.0)
-    avg = {"lag_ms": lag_ms.round(3).tolist(), "n": len(snips["x"])}
-    sw_mean = float("nan")
-    if snips["x"]:
-        for k in ("x", "lfp"):
-            S = np.array(snips[k])
-            avg[f"{k}_mean"] = S.mean(0).round(3).tolist()
-            avg[f"{k}_sd"] = S.std(0).round(3).tolist()
-        m = np.array(avg["lfp_mean"])
-        w = np.abs(lag_ms) <= p.sw_win_ms
-        sw_mean = float(m[w][int(np.argmax(np.abs(m[w])))])
-    ch.average = avg
-    # examples: the largest kept events
-    for e in sorted(kept, key=lambda e: -e["score"])[:p.n_examples]:
-        sx, sf = e["_snip"][0], e["_snip"][1]
-        if sx is not None:
-            ch.examples.append({"peak": e["peak"], "score": e["score"], "x": sx.round(2).tolist(),
-                                "ripple": sf.round(2).tolist()})
+    sw_sel = [e["sw_uV"] for e, h in zip(kept, has_sw) if h and np.isfinite(e["sw_uV"])]
+    sw_uV = float(np.median(sw_sel)) if sw_sel else float("nan")
+    for e in kept + ch.rejected:
+        if e.get("_snip") and e["_snip"][0] is not None:
+            ch.snippets[round(e["peak"], 4)] = e["_snip"]
     sw_frac = n_sw / n if n else float("nan")
     ch.summary = {
         "n_kept": n, "n_candidates": n + len(ch.rejected), "rejected": reasons,
@@ -338,7 +328,7 @@ def _summarise(ch: ChannelScreen, ctx: dict, fs: float, duration_s: float, p: Sc
         "amp_uV": med("amp_uV"), "narrow": med("narrow"), "shared": med("shared"),
         "sw_frac": sw_frac, "sw_chance": chance,
         "sw_p": binom_sf(n_sw, n, chance) if n and np.isfinite(chance) else float("nan"),
-        "sw_polarity": pol if n_sw else "", "sw_polarity_frac": pol_cons, "sw_mean_uV": sw_mean,
+        "sw_polarity": pol if n_sw else "", "sw_polarity_frac": pol_cons, "sw_uV": sw_uV,
         "sw_excess_per_min": (n * (sw_frac - chance)) / (duration_s / 60.0) if n and duration_s > 0 else 0.0,
     }
     ch.summary["flags"] = flags(ch.summary, p)
@@ -356,7 +346,7 @@ def flags(s: dict, p: ScreenParams) -> str:
     f = s["freq_hz"]
     if s["n_kept"] and np.isfinite(f) and not p.freq_range[0] <= f <= p.freq_range[1]:
         out.append("frequency")
-    if p.sw_max_uV and np.isfinite(s["sw_mean_uV"]) and abs(s["sw_mean_uV"]) > p.sw_max_uV:
+    if p.sw_max_uV and np.isfinite(s["sw_uV"]) and abs(s["sw_uV"]) > p.sw_max_uV:
         out.append("sw_too_large")
     if p.shared_max < 1 and np.isfinite(s["shared"]) and s["shared"] >= p.shared_max:
         out.append("common_mode")
@@ -522,7 +512,7 @@ def _jsonable(d):
 # ---------------------------------------------------------------------------
 
 TABLE_COLUMNS = ["rank", "channel", "verdict", "flags", "n_kept", "rate_per_min", "freq_hz", "duration_ms", "amp_uV",
-                 "sw_frac", "sw_chance", "sw_p", "sw_polarity", "sw_polarity_frac", "sw_mean_uV", "narrow",
+                 "sw_frac", "sw_chance", "sw_p", "sw_polarity", "sw_polarity_frac", "sw_uV", "narrow",
                  "shared", "n_candidates", "rejected"]
 
 
@@ -555,7 +545,7 @@ def write_tables(res: ScreenResult, out_dir: str | Path) -> dict[str, Path]:
         w.writeheader()
         for r in res.table():
             w.writerow({**r, "rejected": " ".join(f"{k}:{n}" for k, n in r["rejected"].items())})
-    ev_cols = ["channel", "start", "peak", "end", "duration", "score", "freq_hz", "amp_uV", "sw_z", "narrow",
+    ev_cols = ["channel", "start", "peak", "end", "duration", "score", "freq_hz", "amp_uV", "sw_z", "sw_uV", "narrow",
                "band_fold", "hf_fold", "line_frac", "shared", "noise_sd", "move_z", "reason"]
     with open(paths["events"], "w", newline="") as f:
         w = csv.DictWriter(f, ev_cols, extrasaction="ignore")
@@ -572,17 +562,20 @@ VERDICT_COLOURS = {"likely": "#1b9e77", "possible": "#d95f02", "unlikely": "#9e9
 
 def write_report(res: ScreenResult, out_dir: str | Path, title: str | None = None, detail: int = 8) -> Path:
     """Tables plus an ``index.html``: the ranked table, a per-channel overview, and for the ``detail``
-    best-ranked channels (and every ``likely`` one) the triggered averages, example events and the
-    distributions of frequency and sharp-wave z."""
+    best-ranked channels (and every ``likely`` one) the largest single events and the distributions of
+    frequency and sharp-wave z. ``browse.html`` beside it steps through every event."""
     from .report import Report
     out_dir = Path(out_dir)
     write_tables(res, out_dir)
+    write_browser(res, out_dir)
     rep = Report(title or f"SWR channel screen · {Path(res.source).name or res.source}", out_dir,
                  params={**res.params, "_source": res.source, "stream": res.stream,
                          "duration_s": round(res.duration_s, 1), "vetoes": res.vetoes})
     counts = {v: sum(c.summary["verdict"] == v for c in res.channels) for v in VERDICTS}
     rep.section("Verdict", " · ".join(f"{v}: {n}" for v, n in counts.items() if n)
                 + (" — " + "; ".join(res.notes) if res.notes else ""))
+    rep.html('<p><a href="browse.html"><b>Browse every event →</b></a> one event at a time, per channel, '
+             'kept and rejected (← → event, ↑ ↓ channel).</p>')
     rows = [{c: _fmt(r.get(c, "")) for c in TABLE_COLUMNS} for r in res.table()]
     rep.table(rows, caption="Channels ranked by verdict, then by the rate of events carrying a sharp wave "
                             "above chance. channels.csv / events.csv hold the numbers.", title="Ranked channels")
@@ -600,7 +593,8 @@ def write_report(res: ScreenResult, out_dir: str | Path, title: str | None = Non
     ranked = res.ranked()
     show = [c for c in ranked if c.summary["verdict"] == "likely"]
     show += [c for c in ranked[:detail] if c not in show and c.summary["n_kept"]]
-    rep.section("Channels", "Best-ranked channels: triggered averages, the largest events and their measures.")
+    rep.section("Channels", "Best-ranked channels: the largest single events and the distributions of their measures. "
+                "Every event is in browse.html.")
     for c in show:
         fig = _channel_figure(c, res, plt)
         s = c.summary
@@ -638,45 +632,171 @@ def _overview_figure(res: ScreenResult, plt):
 
 
 def _channel_figure(c: ChannelScreen, res: ScreenResult, plt):
-    ne = len(c.examples)
+    """Distributions of frequency and sharp-wave z, and the largest single events (no averaging)."""
+    big = [e for e in sorted(c.events, key=lambda e: -e["score"]) if round(e["peak"], 4) in c.snippets][:res.params["n_examples"]]
     fig = plt.figure(figsize=(12, 6.5))
-    gs = fig.add_gridspec(2, max(ne, 3) + 3)
-    av = c.average
-    lag = np.array(av.get("lag_ms", []))
-    a0 = fig.add_subplot(gs[0, :3])
-    if "x_mean" in av:
-        m, sd = np.array(av["x_mean"]), np.array(av["x_sd"])
-        a0.fill_between(lag, m - sd, m + sd, color="#999", alpha=0.25, lw=0)
-        a0.plot(lag, m, color="k", lw=0.8, label="wideband")
-        a0.plot(lag, av["lfp_mean"], color="#c44e52", lw=1.5, label=f"{res.params['sw_band'][0]:g}–{res.params['sw_band'][1]:g} Hz")
-        a0.legend(fontsize=7, frameon=False)
-    a0.set_title(f"average of {av.get('n', 0)} events", fontsize=9)
-    a0.set_xlabel("ms from ripple peak")
-    a0.set_ylabel("µV")
-    a1 = fig.add_subplot(gs[0, 3:5])
+    gs = fig.add_gridspec(2, max(len(big), 2))
+    half = max(1, gs.ncols // 2)
+    a1 = fig.add_subplot(gs[0, :half])
     f = [e["freq_hz"] for e in c.events if np.isfinite(e["freq_hz"])]
     a1.hist(f, bins=np.arange(80, 305, 10), color="#55a868")
     a1.set_xlabel("event frequency (Hz)")
     a1.set_title("frequency", fontsize=9)
-    a2 = fig.add_subplot(gs[0, 5:])
+    a2 = fig.add_subplot(gs[0, half:])
     z = [e["sw_z"] for e in c.events]
     a2.hist(z, bins=np.linspace(-8, 8, 33), color="#4c72b0")
-    for s in (-1, 1):
-        a2.axvline(s * res.params["sw_z"], color="k", ls=":", lw=0.8)
+    for sgn in (-1, 1):
+        a2.axvline(sgn * res.params["sw_z"], color="k", ls=":", lw=0.8)
     a2.set_xlabel("sharp-wave z at event")
     a2.set_title("sharp wave", fontsize=9)
-    for i, ex in enumerate(c.examples):
+    for i, e in enumerate(big):
+        x, rip, lfp = c.snippets[round(e["peak"], 4)]
         a = fig.add_subplot(gs[1, i])
-        lx = np.arange(len(ex["x"])) - len(ex["x"]) // 2
-        lx = lx / (len(ex["x"]) // 2 or 1) * res.params["example_ms"]
-        a.plot(lx, ex["x"], color="k", lw=0.6)
-        a.plot(lx, np.array(ex["ripple"]) - 3 * np.std(ex["x"]), color="#dd8452", lw=0.6)
-        a.set_title(f"{ex['peak']:.2f} s · {ex['score']:.0f} SD", fontsize=7)
+        lx = (np.arange(x.size) - x.size // 2) / (x.size // 2 or 1) * res.params["example_ms"]
+        a.plot(lx, x, color="k", lw=0.5)
+        a.plot(lx, lfp, color="#c44e52", lw=1.0)
+        a.plot(lx, np.asarray(rip) * 2 - 3 * np.std(x), color="#dd8452", lw=0.5)
+        a.axvspan((e["start"] - e["peak"]) * 1000, (e["end"] - e["peak"]) * 1000, color="#dd8452", alpha=0.1, lw=0)
+        a.set_title(f"{e['peak']:.2f} s · {e['score']:.0f} SD", fontsize=7)
         a.set_yticks([])
         a.tick_params(labelsize=6)
-    fig.suptitle(f"{c.name}  ·  {c.summary['verdict']}", fontsize=11)
+    fig.suptitle(f"{c.name}  ·  {c.summary['verdict']}   (black wideband, red 2–40 Hz, orange ripple band ×2; "
+                 f"every event in browse.html)", fontsize=10)
     fig.tight_layout()
     return fig
+
+
+def _b64_int16(arrs: list[np.ndarray]) -> tuple[list[str], float]:
+    import base64
+    m = max(float(np.max(np.abs(a))) for a in arrs) or 1.0
+    scale = m / 32000.0
+    return [base64.b64encode(np.round(np.asarray(a) / scale).astype("<i2").tobytes()).decode() for a in arrs], scale
+
+
+BROWSE_FIELDS = ("start", "peak", "end", "duration", "score", "freq_hz", "amp_uV", "sw_z", "sw_uV", "narrow",
+                 "shared", "line_frac", "noise_sd", "move_z", "reason")
+
+
+def browse_data(res: ScreenResult) -> dict:
+    """What browse.html embeds: per channel (ranked) its summary and its events with int16 snippets."""
+    p = res.params
+    chans = []
+    for c in res.ranked():
+        def pick(evs, cap):
+            evs = [e for e in evs if round(e["peak"], 4) in c.snippets]
+            if len(evs) > cap:
+                evs = sorted(evs, key=lambda e: -e["score"])[:cap]
+            return sorted(evs, key=lambda e: e["peak"])
+        evs = []
+        for e in pick(c.events, p["max_browse"]) + pick(c.rejected, p["max_browse_rejected"]):
+            enc, scale = _b64_int16(list(c.snippets[round(e["peak"], 4)]))
+            evs.append({**{k: _jsonable(e.get(k)) for k in BROWSE_FIELDS if k in e}, "w": enc[0], "r": enc[1],
+                        "l": enc[2], "k": scale})
+        evs.sort(key=lambda e: e["peak"])
+        chans.append({"name": c.name, "summary": _jsonable({k: v for k, v in c.summary.items()}),
+                      "n_kept_total": len(c.events), "n_rejected_total": len(c.rejected), "events": evs})
+    return {"source": res.source, "stream": res.stream, "duration_s": res.duration_s, "half_ms": p["example_ms"],
+            "band": [p["low_hz"], p["high_hz"]], "sw_band": p["sw_band"], "channels": chans}
+
+
+def write_browser(res: ScreenResult, out_dir: str | Path, name: str = "browse.html") -> Path:
+    """A self-contained page to step through every event, one at a time (no averaging)."""
+    out = Path(out_dir) / name
+    out.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(browse_data(res), separators=(",", ":")).replace("</", "<\\/")
+    out.write_text(BROWSE_HTML.replace("/*DATA*/null", data), encoding="utf-8")
+    return out
+
+
+BROWSE_HTML = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>SWR events</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#6e6e73;--line:#e3e3e6;--sel:#e8f0fe;--wide:#1d1d1f;--rip:#d9661f;--lfp:#c0392b;
+--span:rgba(217,102,31,.12);--likely:#1b9e77;--possible:#d95f02;--unlikely:#9e9e9e;--none:#c8c8c8;--rej:#b0413e}
+@media (prefers-color-scheme:dark){:root{--bg:#161618;--fg:#e8e8ea;--muted:#9a9aa0;--line:#2c2c30;--sel:#24324a;
+--wide:#e8e8ea;--rip:#f0904a;--lfp:#ff6b5e;--span:rgba(240,144,74,.16)}}
+*{box-sizing:border-box}body{margin:0;font:13px/1.4 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--fg);
+height:100vh;display:grid;grid-template-columns:230px 250px 1fr;grid-template-rows:auto 1fr}
+header{grid-column:1/4;padding:8px 12px;border-bottom:1px solid var(--line);display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+header b{font-size:14px}.muted{color:var(--muted)}
+.list{overflow:auto;border-right:1px solid var(--line)}
+.row{padding:4px 10px;cursor:pointer;display:flex;gap:6px;align-items:center;border-bottom:1px solid var(--line);white-space:nowrap}
+.row.sel{background:var(--sel)}.dot{width:9px;height:9px;border-radius:50%;flex:none}
+.row .n{margin-left:auto;color:var(--muted);font-variant-numeric:tabular-nums}
+.rej{color:var(--rej)}
+main{position:relative;display:flex;flex-direction:column;min-width:0}
+#plotwrap{position:relative;flex:1;min-height:300px}canvas{position:absolute;inset:0;width:100%;height:100%}
+#meas{padding:8px 12px;border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:2px 12px;font-variant-numeric:tabular-nums}
+label{white-space:nowrap}select,input{font:inherit}
+</style></head><body>
+<header><b id="title"></b><span class="muted" id="src"></span>
+<label><input type="checkbox" id="showrej"> rejected events</label>
+<label>sort <select id="sort"><option value="peak">time</option><option value="score">score</option><option value="sw_z">sharp-wave z</option><option value="freq_hz">frequency</option></select></label>
+<label>scale <select id="scale"><option value="event">per event</option><option value="channel">fixed per channel</option></select></label>
+<label>ripple × <select id="rgain"><option>1</option><option selected>2</option><option>5</option><option>10</option></select></label>
+<span class="muted">← → event · ↑ ↓ channel · r rejected</span></header>
+<div class="list" id="chans"></div><div class="list" id="evs"></div>
+<main><div id="plotwrap"><canvas id="cv"></canvas></div><div id="meas"></div></main>
+<script>
+const D=/*DATA*/null;
+const S={ch:0,ev:0,rej:false,sort:"peak",scale:"event",rgain:2};
+const $=id=>document.getElementById(id);
+function css(v){return getComputedStyle(document.documentElement).getPropertyValue(v).trim()}
+function dec(b,k){const s=atob(b),u=new Uint8Array(s.length);for(let i=0;i<s.length;i++)u[i]=s.charCodeAt(i);
+ const a=new Int16Array(u.buffer),o=new Float32Array(a.length);for(let i=0;i<a.length;i++)o[i]=a[i]*k;return o}
+const vcol={likely:"--likely",possible:"--possible",unlikely:"--unlikely","no events":"--none"};
+function f(v,d=1){return v==null||Number.isNaN(v)?"–":(typeof v==="number"?v.toFixed(d):v)}
+function events(){const c=D.channels[S.ch];let e=c.events.filter(x=>S.rej||!x.reason);
+ const k=S.sort;e=e.slice().sort((a,b)=>k==="peak"?a.peak-b.peak:k==="sw_z"?Math.abs(b.sw_z)-Math.abs(a.sw_z):(b[k]??-1e9)-(a[k]??-1e9));return e}
+function chanScale(c){if(c._sc)return c._sc;const m=c.events.filter(e=>!e.reason).map(e=>e.k*32000).sort((a,b)=>a-b);
+ c._sc=m.length?m[Math.floor(m.length*0.9)]:1;return c._sc}
+function renderChans(){const el=$("chans");el.innerHTML="";D.channels.forEach((c,i)=>{const s=c.summary,r=document.createElement("div");
+ r.className="row"+(i===S.ch?" sel":"");r.innerHTML=`<span class="dot" style="background:var(${vcol[s.verdict]})"></span><span>${c.name}</span>`
+ +`<span class="muted">${s.verdict}${s.flags?" ("+s.flags+")":""}</span><span class="n">${s.n_kept}</span>`;
+ r.onclick=()=>{S.ch=i;S.ev=0;update()};el.appendChild(r)});}
+function renderEvs(){const el=$("evs"),ev=events();el.innerHTML="";const c=D.channels[S.ch];
+ const hd=document.createElement("div");hd.className="row muted";hd.textContent=`${ev.length} shown · ${c.n_kept_total} kept, ${c.n_rejected_total} rejected`+(c.events.length<c.n_kept_total+c.n_rejected_total?" (largest kept)":"");el.appendChild(hd);
+ ev.forEach((e,i)=>{const r=document.createElement("div");r.className="row"+(i===S.ev?" sel":"")+(e.reason?" rej":"");
+ r.innerHTML=`<span>${e.peak.toFixed(3)} s</span><span class="muted">${f(e.score,0)} SD · ${f(e.freq_hz,0)} Hz</span><span class="n">${e.reason||(Math.abs(e.sw_z)>=3?"SW "+(e.sw_z>0?"+":"−"):"")}</span>`;
+ r.onclick=()=>{S.ev=i;update()};el.appendChild(r)});const s=el.querySelectorAll(".row.sel")[0];if(s)s.scrollIntoView({block:"nearest"})}
+function draw(){const cv=$("cv"),r=cv.getBoundingClientRect(),dpr=devicePixelRatio||1;cv.width=r.width*dpr;cv.height=r.height*dpr;
+ const g=cv.getContext("2d");g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,r.width,r.height);
+ const ev=events()[S.ev],c=D.channels[S.ch];g.fillStyle=css("--muted");g.font="12px system-ui";
+ if(!ev){g.fillText("no events on this channel",20,30);$("meas").innerHTML="";return}
+ const w=dec(ev.w,ev.k),rp=dec(ev.r,ev.k),l=dec(ev.l,ev.k),n=w.length,H=D.half_ms,L=50,R=r.width-12,T=10,B=r.height-28;
+ const X=i=>L+(R-L)*i/(n-1),tx=ms=>L+(R-L)*(ms+H)/(2*H);
+ const panels=[{y:w,c:"--wide",lab:"wideband µV",o:l,oc:"--lfp"},{y:rp.map(v=>v*S.rgain),c:"--rip",lab:`${D.band[0]}–${D.band[1]} Hz ×${S.rgain}`},{y:l,c:"--lfp",lab:`${D.sw_band[0]}–${D.sw_band[1]} Hz µV`}];
+ const ph=(B-T)/panels.length;
+ g.fillStyle=css("--span");g.fillRect(tx((ev.start-ev.peak)*1000),T,tx((ev.end-ev.peak)*1000)-tx((ev.start-ev.peak)*1000),B-T);
+ g.strokeStyle=css("--line");g.beginPath();g.moveTo(tx(0),T);g.lineTo(tx(0),B);g.stroke();
+ const fixed=S.scale==="channel"?chanScale(c):null;
+ panels.forEach((p,j)=>{const y0=T+ph*j,mid=y0+ph/2;let m=fixed||Math.max(...p.y.map(Math.abs))||1;if(p.o&&!fixed)m=Math.max(m,...p.o.map(Math.abs));
+  const Y=v=>mid-v/m*(ph/2-4);g.strokeStyle=css("--line");g.beginPath();g.moveTo(L,mid);g.lineTo(R,mid);g.stroke();
+  const line=(y,col,lw)=>{g.strokeStyle=css(col);g.lineWidth=lw;g.beginPath();for(let i=0;i<n;i++){const yy=Y(Math.max(-m,Math.min(m,y[i])));i?g.lineTo(X(i),yy):g.moveTo(X(i),yy)}g.stroke()};
+  line(p.y,p.c,0.8);if(p.o)line(p.o,p.oc,1.4);g.lineWidth=1;
+  g.fillStyle=css("--muted");g.fillText(p.lab,L+4,y0+12);g.textAlign="right";g.fillText("±"+m.toFixed(0),L-4,y0+12);g.textAlign="left"});
+ g.fillStyle=css("--muted");g.textAlign="center";for(let ms=-H;ms<=H;ms+=50)g.fillText(ms,tx(ms),B+16);g.fillText("ms from ripple peak",tx(0),B+27);g.textAlign="left";
+ const s=c.summary,fields=[["time",f(ev.peak,3)+" s"],["score",f(ev.score)+" SD"],["frequency",f(ev.freq_hz,0)+" Hz"],["duration",f(ev.duration*1000,0)+" ms"],
+ ["ripple amp",f(ev.amp_uV,0)+" µV"],["sharp wave",f(ev.sw_z)+" z, "+f(ev.sw_uV,0)+" µV"],["narrow band",f(ev.narrow)],["shared",f(ev.shared,2)],
+ ["line frac",f(ev.line_frac,2)],["movement z",f(ev.move_z)],["reference SD",f(ev.noise_sd)],["status",ev.reason?"rejected: "+ev.reason:"kept"]];
+ $("meas").innerHTML=fields.map(([a,b])=>`<div><span class="muted">${a}</span> ${b}</div>`).join("")
+ +`<div style="grid-column:1/-1" class="muted">${c.name}: ${s.verdict}${s.flags?" ("+s.flags+")":""} · ${s.n_kept} kept, ${f(s.rate_per_min)}/min, ${f(s.freq_hz,0)} Hz · sharp wave in ${f(100*s.sw_frac,0)} % vs ${f(100*s.sw_chance,0)} % chance (p ${s.sw_p==null?"–":s.sw_p.toExponential(1)}), polarity ${s.sw_polarity||"–"}</div>`}
+function update(){const n=events().length;S.ev=Math.max(0,Math.min(S.ev,n-1));renderChans();renderEvs();draw();
+ history.replaceState(null,"",`#ch=${encodeURIComponent(D.channels[S.ch].name)}&ev=${S.ev}&rej=${+S.rej}&sort=${S.sort}`)}
+$("title").textContent="SWR events · "+D.source.split("/").slice(-4).join("/");$("src").textContent=`${D.stream} · ${(D.duration_s/60).toFixed(1)} min · ±${D.half_ms} ms around each peak`;
+const h=new URLSearchParams(location.hash.slice(1));if(h.get("ch")){const i=D.channels.findIndex(c=>c.name===h.get("ch"));if(i>=0)S.ch=i}
+S.ev=+(h.get("ev")||0);S.rej=h.get("rej")==="1";S.sort=h.get("sort")||"peak";$("showrej").checked=S.rej;$("sort").value=S.sort;
+$("showrej").onchange=e=>{S.rej=e.target.checked;S.ev=0;update()};$("sort").onchange=e=>{S.sort=e.target.value;S.ev=0;update()};
+$("scale").onchange=e=>{S.scale=e.target.value;draw()};$("rgain").onchange=e=>{S.rgain=+e.target.value;draw()};
+addEventListener("keydown",e=>{if(e.target.tagName==="SELECT")return;const k=e.key;
+ if(k==="ArrowRight"||k==="l"){S.ev++;update()}else if(k==="ArrowLeft"||k==="h"){S.ev--;update()}
+ else if(k==="ArrowDown"||k==="j"){S.ch=Math.min(S.ch+1,D.channels.length-1);S.ev=0;update()}
+ else if(k==="ArrowUp"||k==="k"){S.ch=Math.max(S.ch-1,0);S.ev=0;update()}
+ else if(k==="r"){S.rej=!S.rej;$("showrej").checked=S.rej;S.ev=0;update()}else return;e.preventDefault()});
+addEventListener("resize",draw);matchMedia("(prefers-color-scheme: dark)").addEventListener("change",draw);update();
+</script></body></html>
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -762,6 +882,7 @@ def main(argv: list[str] | None = None) -> int:
             out = results_dir(ts, "swr_screen")
         if a.no_report:
             write_tables(res, out)
+            write_browser(res, out)
         else:
             write_report(res, out, detail=a.detail)
         print(format_table(res, top=12))

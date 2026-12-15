@@ -46,7 +46,7 @@ def test_ripple_channel_with_sharp_wave_is_likely_and_first(result):
     assert res.ranked()[0].name == "E1"
     assert abs(s["n_kept"] - len(times)) <= 3
     assert 145 <= s["freq_hz"] <= 185
-    assert s["sw_frac"] > 0.9 and s["sw_polarity"] == "-" and s["sw_mean_uV"] < -100
+    assert s["sw_frac"] > 0.9 and s["sw_polarity"] == "-" and s["sw_uV"] < -100
     peaks = np.array([e["peak"] for e in by["E1"].events])
     assert np.all(np.min(np.abs(peaks[:, None] - times[None, :]), axis=1) < 0.02)
 
@@ -120,3 +120,16 @@ def test_large_low_frequency_transients_are_flagged():
     s = scr.screen(ts, narrow_min=0).channels[0].summary
     assert s["n_kept"] >= 10
     assert s["flags"] and s["verdict"] == "unlikely"
+
+
+def test_browser_holds_single_events_not_averages(result, tmp_path):
+    import base64, json, re
+    res, _ = result
+    page = scr.write_browser(res, tmp_path)
+    data = json.loads(re.search(r"const D=(\{.*?\});\n", page.read_text()).group(1))
+    ch = next(c for c in data["channels"] if c["name"] == "E1")
+    assert len(ch["events"]) == ch["n_kept_total"] + ch["n_rejected_total"]
+    e = ch["events"][0]
+    w = np.frombuffer(base64.b64decode(e["w"]), "<i2") * e["k"]
+    assert w.size == 2 * round(data["half_ms"] / 1000 * 1500) + 1      # 3 kHz decimates by 2
+    assert "average" not in json.dumps(res.to_dict()["channels"][0])
