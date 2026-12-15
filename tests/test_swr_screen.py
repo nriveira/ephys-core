@@ -122,14 +122,16 @@ def test_large_low_frequency_transients_are_flagged():
     assert s["flags"] and s["verdict"] == "unlikely"
 
 
-def test_browser_holds_single_events_not_averages(result, tmp_path):
-    import base64, json, re
+def test_review_pages_hold_single_events_not_averages(result, tmp_path):
+    import json
     res, _ = result
-    page = scr.write_browser(res, tmp_path)
-    data = json.loads(re.search(r"const D=(\{.*?\});\n", page.read_text()).group(1))
-    ch = next(c for c in data["channels"] if c["name"] == "E1")
-    assert len(ch["events"]) == ch["n_kept_total"] + ch["n_rejected_total"]
-    e = ch["events"][0]
-    w = np.frombuffer(base64.b64decode(e["w"]), "<i2") * e["k"]
-    assert w.size == 2 * round(data["half_ms"] / 1000 * 1500) + 1      # 3 kHz decimates by 2
+    idx = scr.write_review_pages(res, tmp_path)
+    assert "E1/index.html" in idx.read_text()
+    js = (tmp_path / "review" / "E1" / "data.js").read_text()
+    data = json.loads(js[js.index("{"):js.rindex("}") + 1])
+    e1 = {c.name: c for c in res.channels}["E1"]
+    assert len(data["events"]) == len(e1.events) + len(e1.rejected)
+    assert [p["title"].split()[0] for p in data["panels"]] == ["E1", "ripple", "2–40", "normalised"]
+    assert all(p["n_tr"] == 1 for p in data["panels"])          # one channel, no laminar stack
+    assert data["events"][0]["status"] == "kept"
     assert "average" not in json.dumps(res.to_dict()["channels"][0])
