@@ -36,7 +36,7 @@ from typing import Iterable, Sequence
 import numpy as np
 
 __all__ = ["Panel", "snippets", "write_review", "write_browse", "read_labels", "read_ratings", "agreement", "cohen_kappa",
-           "fleiss_kappa", "LABELS"]
+           "fleiss_kappa", "LABELS", "serve", "refresh_pages"]
 
 LABELS = {"1": "yes", "2": "no", "3": "unsure"}
 
@@ -270,6 +270,75 @@ def agreement(ratings: dict[str, dict[int, str]], reference: str | None = None,
     return out
 
 
+def refresh_pages(root: str | Path) -> list[Path]:
+    """Rewrite ``index.html`` of every review page under ``root`` (folders with ``data.js`` written by
+    :func:`write_review`) from the current page template, keeping its title; ``data.js`` and the labels
+    in the browser are untouched (same key). Returns the rewritten pages."""
+    import re
+    done = []
+    for js in sorted(Path(root).rglob("data.js")):
+        page = js.parent / "index.html"
+        if js.name.startswith("._") or not page.exists() or "window.REVIEW" not in js.read_text()[:40]:
+            continue
+        m = re.search(r"<title>(.*?)</title>", page.read_text())
+        page.write_text(_PAGE.replace("__TITLE__", m.group(1) if m else ""))
+        done.append(page)
+    return done
+
+
+def serve(root: str | Path, port: int = 8765, host: str = "127.0.0.1") -> None:
+    """Serve ``root`` (e.g. an ``_analysis`` folder) so review pages save their labels to disk.
+
+    Open a page as ``http://127.0.0.1:<port>/<path to the review folder>/``; every label is written at
+    once to ``<review folder>/../labels/<key>[_<rater>]_labels.csv`` (and still kept in the browser).
+    Only files named ``*_labels.csv`` inside a ``labels`` folder under ``root`` can be written; the
+    previous version of a file is kept as ``.bak``. Local only (127.0.0.1)."""
+    import os
+    import urllib.parse
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    root = Path(root).resolve()
+
+    class Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=str(root), **k)
+
+        def end_headers(self):
+            self.send_header("Cache-Control", "no-store")
+            super().end_headers()
+
+        def do_PUT(self):
+            rel = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path).lstrip("/")
+            dest = (root / rel).resolve()
+            if root not in dest.parents or dest.parent.name != "labels" or not dest.name.endswith("_labels.csv"):
+                self.send_error(403, "only <...>/labels/*_labels.csv under the served folder can be written")
+                return
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 20_000_000:
+                self.send_error(413)
+                return
+            data = self.rfile.read(n)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                os.replace(dest, dest.with_suffix(".csv.bak"))
+            tmp = dest.with_suffix(".csv.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, dest)
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, fmt, *args):
+            if self.command == "PUT":
+                super().log_message(fmt, *args)
+
+    srv = ThreadingHTTPServer((host, port), Handler)
+    print(f"serving {root} at http://{host}:{port}/  (labels save to <review folder>/../labels/; Ctrl-C to stop)", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
 def read_labels(path: str | Path) -> dict[int, str]:
     """{event id: label} from a CSV the page exported (columns ``id`` and ``label``)."""
     out = {}
@@ -307,6 +376,7 @@ main{display:grid;grid-template-columns:minmax(0,1fr) 330px;height:calc(100vh - 
 <span id="who"></span><span id="prog"></span>
 <select id="filt"></select>
 <button id="prev">←</button><button id="next">→</button>
+<span id="saved"></span><button id="savebtn" hidden>Save to folder…</button>
 <button id="exp">Export CSV</button><label><button id="impb">Import</button><input id="imp" type="file" accept=".csv" hidden></label>
 <span style="color:var(--mut)"><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> label · <kbd>0</kbd> clear · <kbd>u</kbd> next unlabelled · <kbd>+</kbd><kbd>−</kbd> gain</span></header>
 <main><div id="plots"><div id="notes"></div></div><div id="side"><div id="info"></div><div id="list"></div></div></main>
@@ -422,7 +492,51 @@ document.getElementById('list').addEventListener('click', ev => { const th = ev.
   R.columns.forEach(c => { const vals = [...new Set(EV.map(e => e[c]))]; if (vals.length > 1 && vals.length <= 8) vals.forEach(v => opts.push([c + '=' + v, c + ' = ' + v])); });
   s.innerHTML = opts.map(([v, t]) => `<option value="${v}">${t}</option>`).join(''); s.onchange = () => { const idx = visible(); if (idx.length && !idx.includes(cur)) cur = idx[0]; draw(); }; })();
 function move(d) { const idx = visible(); if (!idx.length) return; let k = idx.indexOf(cur); k = k < 0 ? 0 : Math.min(Math.max(k + d, 0), idx.length - 1); cur = idx[k]; draw(); }
-function save() { if (!FIX) localStorage.setItem(LK, JSON.stringify(labels)); }
+// ---- saving ---------------------------------------------------------------------------------------
+// Labels always go to this browser's localStorage. They also go to a CSV in the analysis folder:
+//  * served by `python -m ephys_core.review serve <root>` (http): every change is written to ../labels/<file>
+//  * opened from disk in Chrome / Edge / Arc / Brave: "Save to folder…" picks the file once, then every change is written to it
+//  * otherwise only Export CSV takes them out of the browser.
+const SERVED = location.protocol === 'http:' || location.protocol === 'https:';
+const SAVE_URL = '../labels/' + fileName();
+let fileHandle = null, saveTimer = null, dirty = false, loaded = !SERVED;
+function setStatus(ok, msg) { const s = document.getElementById('saved'); s.textContent = msg; s.style.color = ok ? 'var(--yes)' : 'var(--no)'; s.style.fontWeight = ok ? '' : '600'; }
+function save() {
+  if (FIX) return;
+  localStorage.setItem(LK, JSON.stringify(labels));
+  dirty = true; clearTimeout(saveTimer); saveTimer = setTimeout(flush, 300);
+}
+async function flush() {
+  if (FIX || !loaded) return;
+  const n = Object.keys(labels).length, txt = csvText(), when = new Date().toLocaleTimeString();
+  try {
+    if (SERVED) {
+      const r = await fetch(SAVE_URL, {method: 'PUT', body: txt, headers: {'Content-Type': 'text/csv'}});
+      if (!r.ok) throw new Error(r.status + ' ' + (await r.text()));
+      dirty = false; setStatus(true, `✓ ${n} labels saved to labels/${fileName()} (${when})`);
+    } else if (fileHandle && (await fileHandle.queryPermission({mode: 'readwrite'})) === 'granted') {
+      const w = await fileHandle.createWritable(); await w.write(txt); await w.close();
+      dirty = false; setStatus(true, `✓ ${n} labels saved to ${fileHandle.name} (${when})`);
+    } else {
+      setStatus(false, `${n} labels in this browser only: ` + (window.showSaveFilePicker ? 'click Save to folder…' : 'use Export CSV'));
+    }
+  } catch (err) { setStatus(false, `NOT saved to the folder (${err.message}); labels are still in this browser`); }
+}
+function parseLabels(txt) {   // {id: label} from an exported CSV (quoted fields allowed)
+  const rows = [], re = /("([^"]|"")*"|[^,\r\n]*)(,|\r?\n|$)/g; let row = [], m;
+  while ((m = re.exec(txt)) && m[0] !== '') { let v = m[1]; if (v.startsWith('"')) v = v.slice(1, -1).replace(/""/g, '"'); row.push(v); if (m[3] !== ',') { rows.push(row); row = []; } }
+  const head = rows.shift() || [], ii = head.indexOf('id'), li = head.indexOf('label'), out = {};
+  if (ii < 0 || li < 0) throw new Error('CSV needs id and label columns');
+  rows.forEach(c => { const lab = (c[li] || '').trim(); if (c[ii] !== undefined && c[ii] !== '' && lab) out[c[ii]] = lab; });
+  return out;
+}
+function merge(got) { let n = 0; for (const [id, l] of Object.entries(got)) if (!labels[id]) { labels[id] = l; n++; } return n; }
+function idb(put, val) { return new Promise((res, rej) => { const o = indexedDB.open('ephys-review', 1);
+  o.onupgradeneeded = () => o.result.createObjectStore('h');
+  o.onsuccess = () => { const st = o.result.transaction('h', put ? 'readwrite' : 'readonly').objectStore('h'), q = put ? st.put(val, LK) : st.get(LK);
+    q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); };
+  o.onerror = () => rej(o.error); }); }
+window.addEventListener('beforeunload', ev => { if (dirty && !FIX) { flush(); ev.preventDefault(); ev.returnValue = ''; } });
 function setLab(l) { if (FIX) return; const id = EV[cur].id; if (l) labels[id] = l; else delete labels[id]; save(); move(1); if (!l) draw(); }
 document.addEventListener('keydown', ev => {
   if (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT' || ev.metaKey || ev.ctrlKey) return;
@@ -440,7 +554,7 @@ function csvText() {
   const rows = [[...cols, 'rater', 'label'].join(',')].concat(EV.map(e => [...cols.map(c => q(e[c])), q(RATER), labels[e.id] || ''].join(',')));
   return rows.join('\n') + '\n';
 }
-const fileName = () => (R.key + (RATER ? '_' + RATER : '')).replace(/[^A-Za-z0-9._-]+/g, '_') + '_labels.csv';
+function fileName() { return (R.key + (RATER ? '_' + RATER : '')).replace(/[^A-Za-z0-9._-]+/g, '_') + '_labels.csv'; }
 // Export: a save dialog where the browser has one (Chrome, Edge), else a download; the CSV is also
 // shown in a box to copy, so labels can always leave the page even when downloads are blocked
 document.getElementById('exp').onclick = async () => {
@@ -470,9 +584,8 @@ function showCsv(txt, msg) {
 }
 document.getElementById('impb').onclick = () => document.getElementById('imp').click();
 document.getElementById('imp').onchange = async ev => {
-  const txt = await ev.target.files[0].text(), lines = txt.trim().split(/\r?\n/), head = lines[0].split(','), ii = head.indexOf('id'), li = head.indexOf('label');
-  if (ii < 0 || li < 0) { alert('CSV needs id and label columns'); return; }
-  let n = 0; lines.slice(1).forEach(l => { const c = l.split(','), lab = (c[li] || '').trim(); if (lab) { labels[c[ii]] = lab; n++; } }); save(); draw(); alert(n + ' labels imported');
+  let got; try { got = parseLabels(await ev.target.files[0].text()); } catch (e) { alert(e.message); return; }
+  Object.assign(labels, got); save(); draw(); alert(Object.keys(got).length + ' labels imported');
 };
 if (R.rater) { const w = document.getElementById('who'); w.innerHTML = `rater <b>${RATER}</b> <button id="chg">change</button>`;
   document.getElementById('chg').onclick = () => { localStorage.removeItem('review:' + R.key + ':rater'); location.reload(); }; }
@@ -483,7 +596,46 @@ if (FIX) {   // view-only: browse the labelled events class by class
   const hint = [...document.querySelectorAll('header span')].find(x => x.textContent.includes('label ·')); if (hint) hint.innerHTML = '<kbd>←</kbd><kbd>→</kbd> flip · pick a class in the menu · <kbd>+</kbd><kbd>−</kbd> gain' + (FIX.rater ? ` · labels by <b>${FIX.rater}</b>` : '');
   s.value = s.options[0].value; const idx = visible(); if (idx.length) cur = idx[0];
 }
+if (!FIX) {
+  const sb = document.getElementById('savebtn');
+  if (SERVED) {   // load what the folder already has (e.g. an earlier export), then keep it up to date
+    fetch(SAVE_URL, {cache: 'no-store'}).then(r => r.ok ? r.text() : '').then(txt => { if (txt) merge(parseLabels(txt)); })
+      .catch(err => setStatus(false, 'could not read labels/' + fileName() + ': ' + err.message))
+      .finally(() => { loaded = true; localStorage.setItem(LK, JSON.stringify(labels)); draw(); dirty = true; flush(); });
+  } else if (window.showSaveFilePicker) {
+    sb.hidden = false;
+    idb(false).then(h => { if (h) { fileHandle = h; sb.textContent = 'Resume saving to ' + h.name; } }).catch(() => {}).finally(flush);
+    sb.onclick = async () => {
+      try {
+        if (fileHandle && (await fileHandle.queryPermission({mode: 'readwrite'})) !== 'granted') await fileHandle.requestPermission({mode: 'readwrite'});
+        else {
+          fileHandle = await showSaveFilePicker({suggestedName: fileName(), types: [{description: 'CSV', accept: {'text/csv': ['.csv']}}]});
+          await idb(true, fileHandle).catch(() => {});
+        }
+        sb.textContent = 'Save to another file…'; dirty = true; await flush();
+      } catch (err) { if (err && err.name !== 'AbortError') setStatus(false, 'NOT saved: ' + err.message); }
+    };
+  } else flush();
+}
 window.addEventListener('resize', draw);
 draw();
 </script></body></html>
 """
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(prog="python -m ephys_core.review")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a_s = sub.add_parser("serve", help="serve a folder so review pages save labels to disk")
+    a_s.add_argument("root", nargs="?", default=".")
+    a_s.add_argument("--port", type=int, default=8765)
+    a_r = sub.add_parser("refresh", help="rewrite every review page's index.html from the current template")
+    a_r.add_argument("root")
+    a = ap.parse_args()
+    if a.cmd == "serve":
+        serve(a.root, a.port)
+    else:
+        for pg in refresh_pages(a.root):
+            print(pg)
