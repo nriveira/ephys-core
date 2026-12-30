@@ -3391,14 +3391,26 @@ function renderClips() {
     const p = l.params || {}, band = p.low_hz != null ? ` ${p.low_hz}–${p.high_hz} Hz` : '';
     lab.textContent = `${a.label}${band}` + (a.multichannel ? '' : ` · ${l.channels || 'raw channels'}`);
     const pl = document.createElement('select'); pl.append(new Option('own panel', 'panel'), new Option('on the raw trace', 'overlay')); pl.value = l.place || 'panel'; pl.disabled = !!a.multichannel;
-    pl.title = 'on the raw trace works for line traces of an exported channel, at the same scale'; pl.onchange = () => { l.place = pl.value; saveClips(); };
+    pl.title = 'on the raw trace works for line traces of an exported channel, at the same scale'; pl.onchange = () => { l.place = pl.value; if (l.place === 'overlay') delete l.detect; clipsChanged(); };
     row.append(lab, pl, mk('✕', 'remove', () => { r.layers.splice(i, 1); clipsChanged(); })); lay.appendChild(row);
+    if (l.analysis === 'filtered' && pl.value === 'panel') lay.appendChild(clipDetectRow(l, p));
   });
   r.streams.forEach((s, i) => {
     const row = document.createElement('div'); row.className = 'clipRow'; const lab = document.createElement('span'); lab.className = 'lab'; lab.textContent = s.stream;
     const ch = document.createElement('input'); ch.type = 'text'; ch.value = s.channels || 'all'; ch.title = 'all, or channel names separated by commas'; ch.onchange = () => { s.channels = ch.value.trim() || 'all'; saveClips(); };
     row.append(lab, ch, mk('✕', 'remove', () => { r.streams.splice(i, 1); clipsChanged(); })); lay.appendChild(row);
   });
+}
+function clipDetectRow(l, p) {                    // NSS and Hilbert envelope over a band-pass; on by default in the ripple band
+  const D = S.clips.info.detect, [f0, f1] = S.clips.info.ripple_hz, lo = p.low_hz ?? 0, hi = p.high_hz ?? 0;
+  const on = l.detect == null ? lo >= f0 && lo < hi && hi <= f1 : !!l.detect, d = {...D, ...(typeof l.detect === 'object' ? l.detect : {})};
+  const row = document.createElement('div'); row.className = 'clipRow'; row.style.paddingLeft = '10px';
+  const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = on; cb.onchange = () => { l.detect = cb.checked ? d : false; clipsChanged(); };
+  const lab = document.createElement('span'); lab.className = 'lab'; lab.textContent = 'NSS + Hilbert envelope, SD';
+  row.title = 'the normalised squared signal of this band (SDs over the whole recording) with its low and high threshold, the Hilbert envelope with the mean power, and where each is crossed';
+  const num = k => { const e = document.createElement('input'); e.type = 'number'; e.step = 0.5; e.min = 0.5; e.value = d[k]; e.style.width = '46px'; e.disabled = !on; e.title = k === 'low_sd' ? 'low threshold: start and end' : 'high threshold: the peak has to pass it';
+    e.onchange = () => { const v = Number(e.value); if (!(v > 0) || (k === 'low_sd' ? v > d.high_sd : v < d.low_sd)) { setStatus('the low threshold has to be above 0 and at most the high one', true); e.value = d[k]; return; } d[k] = v; l.detect = d; saveClips(); }; return e; };
+  row.append(cb, lab, num('low_sd'), num('high_sd')); return row;
 }
 function fillClipSources() {
   const sel = $('clipFrom'), prev = sel.value;

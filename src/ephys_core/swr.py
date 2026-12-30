@@ -422,6 +422,59 @@ def nss_events(nss: np.ndarray, t: np.ndarray, low_sd: float, high_sd: float, mi
     return kept, rejected
 
 
+def ripple_curves(ts: TimeSeries, channel: str, low_hz: float, high_hz: float, order: int = 3,
+                  smooth_ms: float = NSS_SMOOTH_MS, target_hz: float = NSS_RATE_HZ, progress=None) -> dict:
+    """What a ripple detector sees on one channel, over the whole recording: ``{t, nss, envelope, stats}``.
+
+    ``nss`` is exactly what ``swr_nss`` thresholds with the same band, order and smoothing, in SDs. ``envelope`` is the
+    Hilbert amplitude of the same band-passed signal in the channel's unit; its square is the ripple power, so it is
+    above ``stats["envelope_level"]`` exactly where the power is above its mean over the recording. The last few are
+    kept in memory: reading a channel of a long recording takes seconds."""
+    key = (channel, float(low_hz), float(high_hz), int(order), float(smooth_ms), float(target_hz))
+    cache = ts.__dict__.setdefault("_ripple_curves", {})
+    if key not in cache:
+        t, filt, nss, stats = nss_signal(ts, channel, low_hz, high_hz, order, smooth_ms, target_hz, progress=progress)
+        env = envelope(filt, float(ts.fs) / max(1, int(float(ts.fs) // target_hz)))
+        mean_power = float(np.mean(env ** 2))
+        while len(cache) >= 4:
+            cache.pop(next(iter(cache)), None)
+        cache[key] = {"t": t, "nss": nss, "envelope": env,
+                      "stats": {"nss_mean": stats["centre"], "nss_sd": stats["scale"], "mean_power": mean_power, "envelope_level": mean_power ** 0.5}}
+    return cache[key]
+
+
+def _crossings(t: np.ndarray, y: np.ndarray, level: float) -> tuple[np.ndarray, np.ndarray]:
+    """(upward, downward) crossing times of ``level``, interpolated between samples."""
+    a = y > level
+    up, down = np.flatnonzero(~a[:-1] & a[1:]), np.flatnonzero(a[:-1] & ~a[1:])
+    at = lambda i: t[i] + (level - y[i]) / (y[i + 1] - y[i]) * (t[i + 1] - t[i])
+    return at(up), at(down)
+
+
+def nss_crossings(t: np.ndarray, nss: np.ndarray, low_sd: float, high_sd: float) -> dict[str, np.ndarray]:
+    """``high_up`` / ``high_down``: every crossing of ``high_sd``. ``low_up`` / ``low_down``: the crossings of ``low_sd``
+    either side of a stretch that reaches ``high_sd``, its start and end before any merging or duration limit."""
+    hu, hd = _crossings(t, nss, high_sd)
+    lu, ld = _crossings(t, nss, low_sd)
+    peaks = np.sort(np.r_[hu, hd])
+    i, j = np.searchsorted(lu, peaks, "right") - 1, np.searchsorted(ld, peaks, "left")
+    return {"high_up": hu, "high_down": hd, "low_up": lu[np.unique(i[i >= 0])], "low_down": ld[np.unique(j[j < ld.size])]}
+
+
+def power_bounds(t: np.ndarray, env: np.ndarray, level: float, windows: list[tuple[float, float]]) -> dict[str, np.ndarray]:
+    """``up`` / ``down``: for each window, where the envelope crosses ``level`` either side of its highest point there."""
+    up, down = _crossings(t, env, level)
+    ups, downs = set(), set()
+    for a, b in windows:
+        i = int(np.searchsorted(t, a))
+        k = i + int(np.argmax(env[i:max(int(np.searchsorted(t, b, "right")), i + 1)]))
+        if k < t.size and env[k] > level:
+            m, n = np.searchsorted(up, t[k], "right") - 1, np.searchsorted(down, t[k], "left")
+            ups |= {float(up[m])} if m >= 0 else set()
+            downs |= {float(down[n])} if n < down.size else set()
+    return {"up": np.array(sorted(ups)), "down": np.array(sorted(downs))}
+
+
 def nss_features(ts, channel, stats, low_hz, high_hz, order, smooth_ms, **_):
     _, filt, nss, _ = nss_signal(ts, channel, low_hz, high_hz, order, smooth_ms, stats=stats)
     raw = ts.channel(channel)

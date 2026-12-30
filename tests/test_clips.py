@@ -185,3 +185,74 @@ def test_legend_names_are_short_but_distinct():
     b, l = "Ripple Detector BroadbandStream-B TTL8 on (Record Node 121)", "Ripple Detector LFPStream-B TTL8 on (Record Node 121)"
     assert clips._short_names([b, "TTL3 on"], {"TTL3 on": "LED"}) == {b: "Ripple Detector TTL8 on", "TTL3 on": "LED"}
     assert clips._short_names([b, l], None) == {b: b, l: l}
+
+
+@pytest.fixture
+def ripples(tmp_path):
+    """Quiet noise with a strong and a weak 170 Hz burst."""
+    fs, t = 2500.0, 20 + np.arange(0, 60, 1 / 2500.0)
+    y = np.random.default_rng(1).normal(size=t.size) * 15
+    for p, a in ((30.0, 120.0), (55.0, 14.0)):
+        y += a * np.exp(-((t - p) / 0.012) ** 2) * np.sin(2 * np.pi * 170 * (t - p))
+    (tmp_path / "rec").mkdir()
+    return dio.TimeSeries(t, y[:, None], ["CH1"], fs, str(tmp_path / "rec"), units=["uV"])
+
+
+BAND = {"analysis": "filtered", "channels": "CH1", "params": {"low_hz": 120, "high_hz": 200, "order": 3}}
+
+
+def test_nss_curve_is_the_detectors_and_its_crossings_are_the_event(ripples):
+    from ephys_core import detect
+    clip = {"clips": [{"t0": 29.9, "t1": 30.1, "zero": 30.0}], "layers": [BAND]}
+    la = clips.extract(ripples, clip)[0].layers[0]
+    det = detect.run(ripples, "swr_nss", "CH1", {})
+    ev = next(e for e in det["events"] if abs(e["peak"] - 30) < 0.02)
+    nss = next(tr for tr in la["traces"] if tr.name == "CH1 NSS (SD)")
+    assert abs(nss.y.max() - ev["score"]) < 1e-9                           # the whole recording's mean and SD, not the clip's
+    x = {tr.name: tr.x for tr in la["traces"] if tr.kind == "events"}
+    up, down = x["CH1 NSS rises through 2 SD"], x["CH1 NSS falls through 2 SD"]
+    assert up.size == down.size == 1 and 0 <= ev["start"] - up[0] <= 1 / 1250 and 0 <= down[0] - ev["end"] <= 1 / 1250
+    assert up[0] < x["CH1 NSS rises through 5 SD"][0] < 30 < x["CH1 NSS falls through 5 SD"][-1] < down[0]
+
+
+def test_envelope_crossings_are_where_the_power_is_the_sessions_mean(ripples):
+    from ephys_core import swr
+    ev = [{"start": 29.98, "end": 30.02, "peak": 30.0}]
+    la = clips.extract(ripples, {"clips": clips.around(ev), "marks": {"r": ev}, "layers": [BAND]})[0].layers[0]
+    _, filt, _, _ = swr.nss_signal(ripples, "CH1", 120, 200, 3, 8.8)
+    env = analysis.envelope(filt, 1250.0)
+    level = la["detect"]["envelope_level"]
+    assert abs(level - np.sqrt(np.mean(env ** 2))) < 1e-9
+    a, b = (next(tr.x for tr in la["traces"] if tr.name == f"CH1 Hilbert envelope {w} through mean power") for w in ("rises", "falls"))
+    tr = next(tr for tr in la["traces"] if tr.name.startswith("CH1 Hilbert envelope (uV)"))
+    assert a.size == b.size == 1 and a[0] < 30 < b[0]
+    assert np.allclose(np.interp([a[0], b[0]], tr.x, tr.y), level) and tr.y[(tr.x > a[0]) & (tr.x < b[0])].min() > level
+
+
+def test_a_ripple_below_the_high_threshold_has_no_nss_crossings(ripples):
+    la = clips.extract(ripples, {"clips": [{"t0": 54.9, "t1": 55.1}], "layers": [{**BAND, "detect": {"high_sd": 50, "low_sd": 40}}]})[0].layers[0]
+    assert all(tr.x.size == 0 for tr in la["traces"] if "NSS" in tr.name and tr.kind == "events")
+
+
+def test_curves_are_on_by_default_only_in_the_ripple_band(ripples):
+    names = lambda **k: [tr.name for tr in clips.extract(ripples, {"clips": [{"t0": 29.9, "t1": 30.1}], "layers": [{**BAND, **k}]})[0].layers[0]["traces"]]
+    theta = {"low_hz": 5, "high_hz": 12}
+    assert len(names()) > 1 and len(names(detect=False)) == len(names(params=theta)) == len(names(place="overlay")) == 1
+    assert len(names(params=theta, detect=True)) > 1
+    for bad in ({"high_sd": 1}, {"sd": 3}, 5):
+        with pytest.raises(ValueError):
+            names(detect=bad)
+
+
+def test_curves_are_drawn_exported_and_recorded(ripples, tmp_path):
+    recipe = {"clips": [{"name": "a", "t0": 29.9, "t1": 30.1}, {"name": "b", "t0": 54.9, "t1": 55.1}], "layers": [BAND]}
+    d = tmp_path / "x"
+    clips.export(ripples, recipe, "x", tmp_path, ("npz", "csv", "svg"))
+    z = np.load(d / "a.npz")
+    assert list(z["layer1_2_names"]) == ["CH1 NSS (SD)", "CH1 Hilbert envelope (uV)"] and z["layer1_y"].shape[1] == 1
+    assert "layer1 CH1 NSS rises through 5 SD" in list(z["events_set"])
+    svg = (d / "figure.svg").read_text()
+    assert all(s in svg for s in (">NSS<", ">Hilbert envelope<", ">mean power<", ">2 and 5 SD<"))
+    saved = json.loads((d / "clips.json").read_text())["layers"][0]["detect"]
+    assert saved["high_sd"] == 5 and saved["nss_sd"] > 0 and saved["mean_power"] > 0
+    assert clips.render(clips.extract(ripples, {**recipe, "figure": {"scale_bars": False}}), {"scale_bars": False}, "png", 60)

@@ -17,6 +17,14 @@ with them::
     }
     out = export(ts, recipe, "fig2", formats=("npz", "csv", "svg"))
 
+A band-pass layer in the ripple band (80-400 Hz) also gets what a ripple detector sees, drawn over the filtered trace
+with the thresholds and where they are crossed: the normalised squared signal (NSS, as in ``swr_nss``) in SDs, against
+its low and high threshold, and the Hilbert envelope (the root of the ripple power) on the trace's own scale, against
+the mean power. Mean and SD are those of the whole recording. The envelope's crossings are marked around its highest
+point inside each event of the clip, or in the clip when it holds none. ``"detect": False`` in the layer turns all this
+off, ``"detect": {"low_sd": 2, "high_sd": 5, "smooth_ms": 8.8}`` changes it. The layer's own band and order are used, so
+the NSS is the detector's only when those match its settings (120-200 Hz, order 3 by default).
+
 The raw samples are the ones in the file (every channel in its physical unit, no filter, no
 decimation) unless ``resample_hz`` asks for a lower rate, in which case an anti-alias low-pass runs
 first. "Raw" means as recorded: processors upstream of the Record Node (a notch, a common average)
@@ -45,6 +53,7 @@ import numpy as np
 from . import analysis as _an
 from . import channels as _chan
 from . import detect as _det
+from . import swr as _swr
 from .io import TimeSeries, load as _load
 from .probe import auto_probe, depth_order
 from .signal import decimate_minmax, lowpass
@@ -53,6 +62,9 @@ DATA_FORMATS = ("npz", "csv", "mat")
 FIGURE_FORMATS = ("svg", "pdf", "png")
 MAX_VALUES = 300_000_000          # samples x channels in one clip: above this it is a copy of the recording, not a clip
 FIGURE_MAX_CLIPS = 12
+DETECT = {"low_sd": 2.0, "high_sd": 5.0, "smooth_ms": _swr.NSS_SMOOTH_MS}
+RIPPLE_HZ = (80.0, 400.0)         # a band-pass inside this gets the detection curves unless its layer says otherwise
+CURVES = {"nss": "NSS", "envelope": "Hilbert envelope"}
 FIGURE = {"width_mm": 180.0, "height_mm": 0.0, "font_pt": 7.0, "line_pt": 0.5, "gain": 1.0, "scale_bars": True}
 RECIPE = {"clips": [], "channels": "kind:headstage", "order": "recorded", "skip_bad": True, "bad": [], "resample_hz": 0.0,
           "layers": [], "streams": [], "events": [], "detections": [], "spikes": "", "marks": {}, "labels": {}, "figure": FIGURE}
@@ -105,7 +117,32 @@ def normalise(ts: TimeSeries, recipe: dict) -> dict:
             raise ValueError("a layer's place is 'panel' or 'overlay'")
         if layer.get("channels"):
             ts.select(layer["channels"])
+        detect_settings(layer)
     return r
+
+
+def detect_settings(layer: dict) -> dict | None:
+    """The thresholds and smoothing of a layer's NSS and Hilbert-envelope curves, or None when it has none."""
+    d = layer.get("detect")
+    if layer.get("analysis") != "filtered" or layer.get("place", "panel") != "panel":
+        if d:
+            raise ValueError("detection curves go with a band-pass filter ('filtered') in its own panel")
+        return None
+    if d is False:
+        return None
+    if d is None:
+        p = _an.REGISTRY["filtered"].coerce(layer.get("params") or {})
+        if not (RIPPLE_HZ[0] <= p["low_hz"] < p["high_hz"] <= RIPPLE_HZ[1]):
+            return None
+    if d is not None and d is not True and not isinstance(d, dict):
+        raise ValueError("a layer's detect is true, false or {low_sd, high_sd, smooth_ms}")
+    d = d if isinstance(d, dict) else {}
+    if set(d) - set(DETECT):
+        raise ValueError(f"unknown detect settings {sorted(set(d) - set(DETECT))}; known: {sorted(DETECT)}")
+    out = {k: float(d.get(k, v)) for k, v in DETECT.items()}
+    if not (0 < out["low_sd"] <= out["high_sd"] and out["smooth_ms"] >= 0):
+        raise ValueError("detect needs 0 < low_sd <= high_sd and smooth_ms >= 0")
+    return out
 
 
 def around(events: Iterable[dict], pre_ms: float = 100.0, post_ms: float = 100.0, align: str = "peak",
@@ -237,8 +274,31 @@ def _layer(ts: TimeSeries, spec: dict, key: str, channel: str, t0: float, t1: fl
         res = an.fn(ts.window(t0, t1), channel, **kw)
         traces = res.traces
     return {"key": key, "analysis": an.name, "label": spec.get("label") or an.label, "params": params, "place": spec.get("place", "panel"),
-            "channel": None if an.multichannel else channel, "unit": ts.unit(channel), "domain": res.domain,
+            "curves": detect_settings(spec), "channel": None if an.multichannel else channel, "unit": ts.unit(channel), "domain": res.domain,
             "xlabel": res.xlabel, "ylabel": res.ylabel, "traces": traces}
+
+
+def _add_curves(ts: TimeSeries, la: dict, d: dict, clip: "Clip") -> None:
+    """The layer's NSS and Hilbert envelope for one clip, and where they cross their thresholds, as further traces."""
+    p, ch, t0, t1 = la["params"], la["channel"], float(clip.t[0]), float(clip.t[-1])
+    c = _swr.ripple_curves(ts, ch, p["low_hz"], p["high_hz"], p["order"], d["smooth_ms"])
+    lo, hi = np.searchsorted(c["t"], [t0, t1])
+    k = slice(max(lo - 1, 0), min(hi + 2, c["t"].size))      # one sample past each edge, so the curve reaches it
+    level = c["stats"]["envelope_level"]
+    windows = [(max(e["start"], t0), min(e["end"], t1)) for e in clip.events if e["end"] > e["start"]] or [(t0, t1)]
+    found = {"nss": _swr.nss_crossings(c["t"], c["nss"], d["low_sd"], d["high_sd"]),
+             "envelope": _swr.power_bounds(c["t"], c["envelope"], level, windows)}
+    marks = []                                     # (curve, level, times), what the figure draws
+    for key, name in CURVES.items():
+        unit = "SD" if key == "nss" else la["unit"]
+        la["traces"].append(_an.Trace(f"{ch} {name} ({unit})", c["t"][k], c[key][k], "curve"))
+        for what, x in found[key].items():
+            at = d["high_sd" if what.startswith("high") else "low_sd"] if key == "nss" else level
+            x = x[(x >= t0) & (x <= t1)]
+            marks.append((key, at, x))
+            la["traces"].append(_an.Trace(f"{ch} {name} {'rises' if what.endswith('up') else 'falls'} through "
+                                          + (f"{_num(at)} SD" if key == "nss" else "mean power"), x, None, "events"))
+    la["detect"] = {**d, **c["stats"], "marks": marks}
 
 
 def _within(events: Iterable[dict], name: str, t0: float, t1: float) -> list[dict]:
@@ -315,6 +375,10 @@ def extract(ts: TimeSeries, recipe: dict, *, layout: dict | None = None, event_s
             clip.events += _within(event_sets[d]["events"], d, t0, t1)
         for m, evs in (r["marks"] or {}).items():
             clip.events += _within(evs, m, t0, t1)
+        for la in clip.layers:                     # after the events: the envelope is read around them
+            d = la.pop("curves")
+            if d:
+                _add_curves(ts, la, d, clip)
         if src is not None:
             k = (src["times"] >= t0) & (src["times"] <= t1)
             for g in range(len(src["names"])):     # silent groups stay, so rows match between clips
@@ -340,7 +404,7 @@ def _line_groups(clip: Clip) -> list[tuple[str, str, np.ndarray, np.ndarray, lis
     groups: dict[tuple, list] = {}
     for la in clip.layers:
         for tr in la["traces"]:
-            if tr.kind == "line" and tr.y is not None:
+            if tr.kind in ("line", "curve") and tr.y is not None:
                 x = np.asarray(tr.x, float)
                 k = (la["key"], la["domain"], x.size, float(x[0]) if x.size else 0.0, float(x[-1]) if x.size else 0.0)
                 name = tr.name if not la["channel"] or la["channel"] in tr.name else f"{la['channel']} {tr.name}"
@@ -460,6 +524,8 @@ def write_data(clip: Clip, out_dir: Path, fmt: str) -> list[Path]:
 INK, MUTED = "#1a1a1a", "#6b6b66"
 # categorical hues told apart with colour-blind vision: layers take them from the front, event sets from the back
 SERIES = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647")
+CURVE_COLOUR = {"nss": SERIES[1], "envelope": SERIES[2]}
+CURVE_MARK = {"nss": "o", "envelope": "D"}
 _RENDER = threading.Lock()                       # rcParams are global to the process
 
 
@@ -521,7 +587,9 @@ def _draw(clips: list[Clip], st: dict, Figure, labels: dict[str, str] | None = N
 
     # rows: raw first, then one per layer (all its channels), one per stream and unit, spikes last
     keys = list(dict.fromkeys(la["key"] for la in ref.layers))
-    colour = {key: SERIES[i % len(SERIES)] for i, key in enumerate(keys)}
+    curves = any(la.get("detect") for la in ref.layers)
+    free = [x for x in SERIES if not curves or x not in CURVE_COLOUR.values()]
+    colour = {key: free[i % len(free)] for i, key in enumerate(keys)}
     sets = list(dict.fromkeys(e["set"] for c in clips for e in c.events))
     ev_colour = {s: SERIES[::-1][i % len(SERIES)] for i, s in enumerate(sets)}
     shown = _short_names(sets, labels)
@@ -538,7 +606,7 @@ def _draw(clips: list[Clip], st: dict, Figure, labels: dict[str, str] | None = N
         elif las[0]["domain"] != "time":
             rows.append({"kind": "spectrum", "key": key, "n": len(las)})
         elif lines:
-            rows.append({"kind": "lines", "key": key, "n": len(las)})
+            rows.append({"kind": "lines", "key": key, "n": len(las), "detect": bool(las[0].get("detect"))})
     for j, s in enumerate(ref.streams):
         for u in dict.fromkeys(s["units"]):
             rows.append({"kind": "stream", "i": j, "unit": u, "n": 1})
@@ -546,6 +614,8 @@ def _draw(clips: list[Clip], st: dict, Figure, labels: dict[str, str] | None = N
         rows.append({"kind": "spikes", "n": len(ref.spikes)})
 
     def inches(r):
+        if r.get("detect"):
+            return 1.15 if r["n"] == 1 else 0.6 * r["n"]
         if r["kind"] in ("raw", "lines"):
             return max(0.55, 0.16 * r["n"]) if r["n"] > 1 else 0.6
         return {"image": 0.9, "spectrum": 0.9, "stream": 0.6}.get(r["kind"]) or max(0.35, 0.06 * r["n"])
@@ -573,7 +643,10 @@ def _draw(clips: list[Clip], st: dict, Figure, labels: dict[str, str] | None = N
             lanes = [[(la["channel"] or "", unit, _coloured(la, [colour[r["key"]], INK, MUTED])) for la in p] for p in pick]
             title = _layer_title(pick[0][0])
         if lanes is not None:
-            _lanes(axes[ri], clips, lanes, unit, rel, st, max_pts, line, bars)
+            detect = bool(r.get("detect"))
+            step = _lanes(axes[ri], clips, lanes, unit, rel, st, max_pts, line, bars, detect)
+            if detect:
+                _curves(axes[ri], pick, step, rel, clips, line)
         for ci, c in enumerate(clips):
             ax = axes[ri][ci]
             if r["kind"] == "image":
@@ -649,12 +722,50 @@ def _draw(clips: list[Clip], st: dict, Figure, labels: dict[str, str] | None = N
     from matplotlib.patches import Patch
     label = {la["key"]: _layer_title({**la, "channel": None}) for la in ref.layers}
     handles = [Line2D([], [], color=colour[key], lw=1, label=label[key]) for key in overlays]
+    if curves:
+        d = next(la["detect"] for la in ref.layers if la.get("detect"))
+        dash = {"nss": ((0, (4, 2)), f"{_num(d['low_sd'])} and {_num(d['high_sd'])} SD"), "envelope": ((0, (1, 1.5)), "mean power")}
+        for key, name in CURVES.items():
+            handles.append(Line2D([], [], color=CURVE_COLOUR[key], lw=1.2, marker=CURVE_MARK[key], ms=3.4, mec="white", mew=0.4, label=name))
+            handles.append(Line2D([], [], color=CURVE_COLOUR[key], lw=0.8, ls=dash[key][0], label=dash[key][1]))
     for s in sets:
         span = any(e["end"] > e["start"] for c in clips for e in c.events if e["set"] == s)
         handles.append(Patch(color=ev_colour[s], alpha=0.3, lw=0, label=shown[s]) if span else Line2D([], [], color=ev_colour[s], lw=0.8, ls=(0, (3, 2)), label=shown[s]))
     if handles:
-        fig.legend(handles=handles, loc="outside upper left", ncols=min(len(handles), 4), frameon=False, handlelength=1.4)
+        fig.legend(handles=handles, loc="outside upper left", ncols=min((len(handles) + 1) // 2 if curves else len(handles), 4), frameon=False, handlelength=1.4)
     return fig
+
+
+def _curves(axs, pick, step, rel, clips, line) -> None:
+    """NSS and Hilbert envelope over their band-passed trace, both from its zero line up, with thresholds and crossings.
+    The envelope shares the trace's scale. The NSS has one SD scale for the row, set so its highest point is as tall as
+    the tallest trace; the threshold lines, named at the right, are its scale."""
+    first = pick[0][0]["detect"]
+    curves = lambda la: list(zip(CURVES, [tr for tr in la["traces"] if tr.kind == "curve"]))
+    peak = {key: max(float(np.max(tr.y)) for p in pick for la in p for name, tr in curves(la) if name == key) for key in CURVES}
+    gap, gain = step
+    tall = peak["envelope"] * gain
+    k = {"envelope": gain, "nss": (tall if len(pick[0]) == 1 else min(tall, 0.6 * gap)) / max(first["high_sd"] * 1.1, peak["nss"])}
+    for ax, c, p in zip(axs, clips, pick):
+        for i, la in enumerate(p):
+            base, d = -i * gap, la["detect"]
+            for y in (d["low_sd"] * k["nss"], d["high_sd"] * k["nss"]):
+                ax.axhline(base + y, color=CURVE_COLOUR["nss"], lw=0.6, ls=(0, (4, 2)), zorder=2.5)
+            ax.axhline(base + d["envelope_level"] * k["envelope"], color=CURVE_COLOUR["envelope"], lw=0.6, ls=(0, (1, 1.5)), zorder=2.5)
+            for key, tr in curves(la):
+                ax.plot(rel(c, tr.x), base + tr.y * k[key], color=CURVE_COLOUR[key], lw=max(1.8 * line, 0.8), zorder=3, solid_joinstyle="round")
+            for key, level, x in d["marks"]:
+                ax.plot(rel(c, x), np.full(len(x), base + level * k[key]), ls="", marker=CURVE_MARK[key], ms=3.4, mfc=CURVE_COLOUR[key], mec="white",
+                        mew=0.4, zorder=4)
+    ax, size = axs[-1], axs[-1].yaxis.label.get_size()
+    lo, hi = ax.get_ylim()
+    low, high = first["low_sd"], first["high_sd"]
+    labels = [(low, f"{_num(low)} SD"), (high, f"{_num(high)} SD")]
+    if (high - low) * k["nss"] / (hi - lo) * ax.get_position().height * ax.figure.get_figheight() * 72 < 1.15 * size:
+        labels = [((low + high) / 2, f"{_num(low)}, {_num(high)} SD")]      # too close for two lines of text
+    for level, text in labels:
+        ax.annotate(text, (1.0, level * k["nss"]), xycoords=ax.get_yaxis_transform(), xytext=(3, 0), textcoords="offset points", ha="left", va="center",
+                    color=MUTED, annotation_clip=False)
 
 
 def _median(y) -> float:
@@ -675,9 +786,10 @@ def _layer_title(la: dict) -> str:
     return f"{la['channel'] + ' ' if la['channel'] else ''}{la['label']}{band}"
 
 
-def _lanes(axs, clips, lanes, unit, rel, st, max_pts, line, bars) -> None:
+def _lanes(axs, clips, lanes, unit, rel, st, max_pts, line, bars, low_bar=False) -> tuple[float, float]:
     """One lane per channel, each on its median, a single scale over all lanes and clips. A channel in another unit
-    than the first is scaled to its lane instead, and says so beside its name. One lane with an axis shows true values."""
+    than the first is scaled to its lane instead, and says so beside its name. One lane with an axis shows true values.
+    ``low_bar`` keeps the scale bar below the first lane's zero line. Returns (distance between lanes, gain)."""
     p2p = [float(np.ptp(tr[0][1])) if len(tr[0][1]) else 0.0 for col in lanes for _, u, tr in col if u == lanes[0][0][1] and tr]
     n = len(lanes[0])
     step = (max(p2p) * 1.05 if n == 1 else 1.1 * float(np.median(p2p))) or 1.0
@@ -715,10 +827,11 @@ def _lanes(axs, clips, lanes, unit, rel, st, max_pts, line, bars) -> None:
         bar = _nice((0.5 if n == 1 else 1.0) * step * 1.0 / gain)
         ax = axs[-1]
         trans = ax.get_yaxis_transform()
-        y0 = lo if n > 1 else (lo + hi - bar * gain) / 2
+        y0 = lo if n > 1 or low_bar else (lo + hi - bar * gain) / 2
         ax.plot([1.02, 1.02], [y0, y0 + bar * gain], color=INK, lw=1.0, transform=trans, clip_on=False, solid_capstyle="butt")
         ax.annotate(f"{_num(bar)} {_mu(unit)}".strip(), (1.02, y0 + bar * gain / 2), xycoords=trans, xytext=(3, 0), textcoords="offset points",
                     ha="left", va="center", rotation=90, annotation_clip=False)
+    return step, gain
 
 
 def _image_row(fig, axs, clips, r, rel) -> None:
@@ -823,7 +936,8 @@ def _provenance(ts: TimeSeries, r: dict, clips: list[Clip], files: list[str]) ->
     ref = clips[0]
     return {"recipe": r, "recording": str(relative(ts.source)) if ts.source and ts.source != "synthetic" else ts.source, "stream": ts.stream,
             "fs_recorded": ts.fs, "fs_exported": ref.fs, "channels": ref.channels, "units": ref.units, "bad_channels": ref.bad, "bad_channels_left_out": ref.left_out,
-            "layers": [{k: la[k] for k in ("key", "analysis", "label", "params", "channel")} for la in ref.layers],
+            "layers": [{**{k: la[k] for k in ("key", "analysis", "label", "params", "channel")},
+                        **({"detect": {k: v for k, v in la["detect"].items() if k != "marks"}} if la.get("detect") else {})} for la in ref.layers],
             "gaps": {c.file: c.gaps for c in clips if c.gaps}, "signal_chain": ts.recording_meta.get("signal_chain") or [],
             "files": files, "ephys_core": ver, "created": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 

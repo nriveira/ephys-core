@@ -420,7 +420,7 @@ class DataServer(ThreadingHTTPServer):
     def clips_json(self) -> dict:
         streams = [s for s in (self.ts.recording_meta.get("stream_channels") or {}) if s and s != self.ts.stream]
         return {"recipe": _clips.load(self.ts), "recording": self.recording_key(), "streams": streams,
-                "can_draw": _clips.can_draw(), "max_figure_clips": _clips.FIGURE_MAX_CLIPS, "dir": str(_clips.clips_dir(self.ts))}
+                "can_draw": _clips.can_draw(), "detect": _clips.DETECT, "ripple_hz": _clips.RIPPLE_HZ, "max_figure_clips": _clips.FIGURE_MAX_CLIPS, "dir": str(_clips.clips_dir(self.ts))}
 
     def clips_post(self, action: str, body: dict) -> dict:
         """The page sends the recording it is showing: another tab may have opened a different one meanwhile."""

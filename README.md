@@ -110,6 +110,10 @@ recipe = {
 clips.export(ts, recipe, "fig2", out_dir="output", formats=("npz", "mat", "svg"))
 ```
 
+A band-pass in the ripple band is drawn with the NSS (2 and 5 SD) and the Hilbert envelope (mean power) over it, and
+marks where each is crossed; mean and SD come from the whole recording. `"detect": False` in the layer turns that off,
+`"detect": {"low_sd": 2, "high_sd": 4}` changes it. Use 120-200 Hz, order 3, for the exact NSS `swr_nss` thresholds.
+
 Raw samples are exported as recorded (full rate, unfiltered, in µV) unless `resample_hz` is set. Text stays text
 in the svg and pdf. `clips.json` beside the files holds the recipe and where the data came from, and
 `clips.export(ts, json.load(open("clips.json")), "fig2")` makes the export again.
