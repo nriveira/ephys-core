@@ -65,6 +65,7 @@ Use `paths.is_available()` to skip work that needs it.
 | `csd` | current source density and the layer estimate |
 | `laminar` | "where am I": band-power, theta amplitude/phase, SWR ripple power, sharp-wave and MUA depth profiles; per-channel AUC against labelled events; per-column CSD for staggered (Poly2) probes; `locate_layers` combines the evidence into a pyramidale depth; `fastica` (numpy) splits laminar LFP into pathway-specific generators |
 | `swr` | `swr_nss` (standard offline ripple detector) and `swr_laminar` |
+| `benchmark` | how the ripple algorithms compare on hand labels: real ripples, ripples caught, share reviewed, latency, agreement |
 | `detect` | detector registry, theta, immobility, online-detection pulses, `compare` |
 | `dentate`, `stim`, `phase`, `features`, `triggered`, `sections` | dentate spikes, stimulus artefacts, theta phase, per-event features, triggered averages, recording sections |
 | `spikes`, `sorting` | threshold spike detection; MountainSort5 sorting (needs the `sorting` extra) |
@@ -96,6 +97,21 @@ uv run --extra viewer ephys-viewer --demo         # synthetic signal
 
 Results the viewer saves still go to `<recording>/dataanalyzer/`, so sessions already analysed
 keep their detections, channel flags and sorting.
+
+### Comparing ripple algorithms
+
+Run two or more methods in the **SWR** tab (use *save as* to keep band or parameter variants), then press **Compare** at
+the top of the side panel and load the label CSV from your review page. Each algorithm gets the share of its reviewed
+detections that are real ripples, the share of your confirmed ripples it caught, how much of its output you have
+reviewed at all, and, for online and causal detectors, its mean latency from the ripple start. *All with hand labels*
+pools every labelled recording under the folder. Event lists from a script join in with:
+
+```python
+from ephys_core import benchmark, detect
+detect.save_result(ts, detect.make_result(ts, "causal", events, "Causal Hilbert", "A_CH4"))   # start, end[, score, detected]
+out = benchmark.benchmark(detect.load_results(ts), benchmark.read_labels("labels.csv"), ts.duration)
+print(benchmark.to_csv(out))
+```
 
 ## Moving code from DataAnalyzer
 

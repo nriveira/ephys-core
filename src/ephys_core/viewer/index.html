@@ -109,6 +109,32 @@
   #swrSess tr { cursor:pointer; }
   #swrSess tr:hover td { background:var(--bg); }
   #swrSess tr.on td { background:var(--accent); color:#fff; }
+  #swrcmp { flex:1; min-width:0; overflow:auto; background:var(--plot-bg); padding:10px 14px 30px; font-size:12px; }
+  #swrcmp h4 { margin:18px 0 4px; font-size:13px; }
+  #swrcmp .bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px; }
+  #swrcmp .bar label { display:inline-flex; align-items:center; gap:4px; }
+  #swrcmp .bar input[type=number] { width:62px; }
+  #swrcmp .bar select { width:auto; }
+  #swrcmp table { border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  #swrcmp th { text-align:left; vertical-align:bottom; font-weight:600; color:var(--muted); padding:3px 12px 3px 6px; border-bottom:1px solid var(--line); }
+  #swrcmp td { padding:4px 12px 4px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+  #swrcmp td small, #swrcmp th small { display:block; color:var(--muted); font-weight:400; font-size:11px; }
+  #swrcmp td.low { color:var(--err); }
+  .cmpKey { display:inline-block; min-width:16px; padding:0 3px; border-radius:3px; color:#fff; text-align:center; font-weight:600; font-size:11px; }
+  :root[data-theme=dark] .cmpKey { color:#141518; }
+  #benchWrap { overflow-x:auto; }
+  #benchRow { display:flex; flex-wrap:wrap; gap:20px; align-items:flex-start; }
+  #benchPlotBox { position:relative; width:460px; max-width:100%; height:340px; }
+  #benchPlotBox canvas { width:100%; height:100%; display:block; }
+  #benchAgree td { text-align:center; padding:5px 8px; min-width:44px; }
+  #benchCand { max-height:360px; overflow:auto; border:1px solid var(--line); border-radius:3px; display:inline-block; max-width:100%; }
+  #benchCand th { position:sticky; top:0; background:var(--panel); }
+  #benchCand td { padding:1px 12px 1px 6px; border:0; }
+  #benchCand tbody tr { cursor:pointer; }
+  #benchCand tbody tr:hover td { background:var(--bg); }
+  #swrMode { display:flex; border:1px solid var(--line); border-radius:3px; overflow:hidden; }
+  #swrMode button { flex:1; border:0; border-radius:0; background:transparent; color:var(--muted); }
+  #swrMode button.on { background:var(--accent); color:#fff; }
   .swrRun { display:flex; gap:5px; align-items:flex-start; padding:3px 4px; border-radius:3px; cursor:pointer; }
   .swrRun.on { background:var(--bg); outline:1px solid var(--accent); }
   .swrRun .lab { flex:1; min-width:0; overflow-wrap:anywhere; line-height:1.25; }
@@ -269,6 +295,7 @@
   </div>
   <div id="swrtab" hidden>
     <div id="swrside">
+      <section><div id="swrMode"><button data-mode="run" class="on" title="one run: session scan, depth profile, what its events add">One run</button><button data-mode="cmp" title="how the algorithms compare on your hand labels, and with each other">Compare</button></div></section>
       <section>
         <h3>Detect sharp-wave ripples</h3>
         <label class="row"><span>method</span><select id="swrDet"></select></label>
@@ -314,6 +341,27 @@
         <div class="evpanel"><canvas id="swrHist"></canvas><div class="ttl" id="swrHistTtl">what the events add</div></div>
       </div>
       <div id="swrSessBox"><div class="ttl" style="position:static; padding:4px 8px">all recordings under the folder <span id="swrSessRoot" class="hint"></span></div><table id="swrSess"><thead><tr><th>recording</th><th>length</th><th>SWR runs (kept · per min · channel · layer confidence)</th></tr></thead><tbody></tbody></table></div>
+    </div>
+    <div id="swrcmp" hidden>
+      <div class="bar">
+        <span id="benchLabels"></span>
+        <button id="benchLoad" title="the CSV a review page saves (Export CSV, or swr/labels/…_labels.csv); a copy is kept with this recording">Load hand labels…</button><input id="benchFile" type="file" accept=".csv,text/csv" hidden>
+        <button id="benchForget" title="remove the copy kept with this recording; your original file is not touched">Remove</button>
+        <label title="all: every recording under the folder that has hand labels and a run of every ticked algorithm">recordings <select id="benchScope"><option value="this">this one</option><option value="all">all with hand labels</option></select></label>
+        <label title="algorithms fire at very different rates, and firing more always catches more ripples. Each one's threshold is raised until it fires this often. Empty: the lowest rate among the ticked algorithms">same rate, per min <input id="benchRate" type="number" min="0" step="1" placeholder="auto"></label>
+        <label title="a detection finds a labelled ripple when they overlap; this widens the ripple on both sides">tolerance ms <input id="benchTol" type="number" min="0" step="5" value="0"></label>
+        <a id="benchCsv" class="hint">Download table (CSV)</a>
+      </div>
+      <div id="benchPick" class="bar" style="margin-top:8px"></div>
+      <div id="benchNote" class="hint" style="margin-top:8px; white-space:pre-line"></div>
+      <div id="benchWrap"><table id="benchTable" style="margin-top:8px"></table></div>
+      <div id="benchRow">
+        <div id="benchPlotSec"><h4>Real ripples against ripples caught</h4><div class="hint">line: the same algorithm with its threshold raised · dot: the run as saved. Drawn while at least 10 reviewed candidates are left</div><div id="benchPlotBox"><canvas id="benchPlot"></canvas></div></div>
+        <div><h4>Do they find the same events?</h4><div class="hint">share of the row's detections that the column also made</div><div style="overflow-x:auto"><table id="benchAgree"></table></div></div>
+      </div>
+      <div id="benchCandSec"><h4>Ripple by ripple</h4>
+        <div class="bar"><select id="benchShow"><option value="split">confirmed ripples that only some algorithms caught</option><option value="missed">confirmed ripples every algorithm missed</option><option value="yes">all confirmed ripples</option><option value="false">rejected candidates that an algorithm detected</option></select><span id="benchCount" class="hint"></span></div>
+        <div id="benchCand" style="margin-top:4px"><table><thead></thead><tbody></tbody></table></div></div>
     </div>
   </div>
   <div id="spktab" hidden>
@@ -565,6 +613,7 @@ function applyTheme(choice) {
   readTheme();
   if (S.meta && S.probeShown) renderProbe();
   if (S.tab === 'events') drawEventPanels();
+  if (S.meta && S.tab === 'swr' && S.bench.on) { renderBenchHead(); renderBench(); }
   if (S.meta) { $('live').querySelectorAll('.sw').forEach((sw, i) => sw.style.background = COLORS[(i + 4) % COLORS.length]); $('events').querySelectorAll('.sw').forEach((sw, i) => sw.style.background = EVENT_COLORS[i % EVENT_COLORS.length]); draw(); }
 }
 let themeChoice = 'auto';
@@ -591,6 +640,7 @@ const S = {
   laneScheme: 'single', laneGroup: 1,
   sect: {include: [], activity: null, suggested: null, drag: null, geo: null},
   swr: {det: null, params: null, sel: null, data: null, sessions: null, geo: {}, inflight: 0},
+  bench: {on: new URLSearchParams(location.search).get('compare') === '1', off: {}, data: null, inflight: 0, key: '', error: ''},
   spk: {ov: null, ch: null, sel: null, geo: null, inflight: 0, units: null, unit: null, unitData: null},
   th: {data: null, ep: null, epoch: 0, sel: null, inflight: 0, busy: false, pending: false, act: null, actBusy: 0, cyc: null, cycBusy: 0, coh: null, cohBusy: 0},
   trig: {data: null, timer: null, inflight: 0, sd: true, trials: true, geo: {}},
@@ -1256,13 +1306,14 @@ async function fetchEvents() {
 async function loadDetections() {
   let r;
   try { r = await getJSON('/api/detections'); } catch (e) { return; }
-  S.dets.schemas = r.detectors; S.dets.info = r.results; S.spikes.summary = r.spikes; S.dets.sorter = r.sorter;
+  S.dets.schemas = r.detectors; S.dets.info = r.results; S.spikes.summary = r.spikes; S.dets.sorter = r.sorter; S.labels = r.labels;
   if (r.pulses) $('evMerge').value = r.pulses.merge_ms;
   if (r.sorter) $('sortAvail').textContent = r.sorter.available ? '' : r.sorter.message;
   if (S.tab === 'theta') enterTheta();          // the Theta tab's event sets come from here
   if (URLQ.has('det')) { for (const n of URLQ.get('det').split(',')) if (r.results[n]) S.dets.shown.add(n); URLQ.delete('det'); }
   renderDetections(); fillDetectForm(); fillSwrForm(); await fetchEvents();
   renderSwrRuns();
+  if (S.bench.on && S.tab === 'swr') fetchBench();
   loadLayers(); loadChannels();
   if (S.tab === 'events') { fillEvDets(); fetchEvent(); }
   if (S.spikes.shown) fetchSpikes();
@@ -2294,7 +2345,7 @@ function renderSwrRuns() {
     const lab = document.createElement('span'); lab.className = 'lab'; lab.textContent = r.label;
     const sub = document.createElement('span'); sub.className = 'n';
     const dur = Math.max((r.t1 || 0) - (r.t0 || 0), 1e-9);
-    sub.textContent = `${r.n_events} kept · ${fmt(60 * r.n_events / dur, 1)}/min · ${r.channel}` + (r.layer_confidence != null ? ` · conf ${fmt(r.layer_confidence, 1)}${r.layer_confident === false ? ' ⚠' : ''}` : '') + (r.params ? ` · ${r.params.low_hz}–${r.params.high_hz} Hz` : '');
+    sub.textContent = `${r.n_events} kept · ${fmt(60 * r.n_events / dur, 1)}/min · ${r.channel}` + (r.layer_confidence != null ? ` · conf ${fmt(r.layer_confidence, 1)}${r.layer_confident === false ? ' ⚠' : ''}` : '') + (r.params && r.params.low_hz != null ? ` · ${r.params.low_hz}–${r.params.high_hz} Hz` : '');
     sub.title = r.layer_confident === false ? 'no clear ripple layer in the depth profile: the channel is a guess' : '';
     lab.appendChild(sub);
     const inEv = imp.has(n), imb = document.createElement('button');
@@ -2478,7 +2529,156 @@ async function openSessionPath(path, streams) {
     S.swr.data = null; renderSwrSessions();
   } catch (e) { setStatus(e.message, true); }
 }
-function enterSwr() { fillSwrForm(); renderSwrRuns(); renderSwrChannels(); loadSwrSessions(); drawSwr(); }
+function enterSwr() { fillSwrForm(); renderSwrRuns(); renderSwrChannels(); loadSwrSessions(); drawSwr(); setSwrMode(S.bench.on); }
+
+// ---------------------------------------------------------------- SWR tab: compare the algorithms on the hand labels
+function setSwrMode(cmp) {
+  S.bench.on = cmp; $('swrmain').hidden = cmp; $('swrcmp').hidden = !cmp;
+  for (const b of document.querySelectorAll('#swrMode button')) b.classList.toggle('on', (b.dataset.mode === 'cmp') === cmp);
+  if (cmp) fetchBench(); else drawSwr();
+}
+// every SWR run, and the TTL lines; only a Ripple Detector's own line is ticked at first
+function benchSets() { return Object.keys(S.dets.info).filter(n => isSwrResult(S.dets.info[n]) || S.dets.info[n].online); }
+function benchOn(n) { const r = S.dets.info[n]; return n in S.bench.off ? !S.bench.off[n] : isSwrResult(r) || /ripple detector/i.test(r.source || ''); }
+function benchLetter(n) { const i = benchSets().indexOf(n); return i < 26 ? String.fromCharCode(65 + i) : String(i + 1); }
+function benchColor(n) { return COLORS[Math.max(benchSets().indexOf(n), 0) % COLORS.length]; }
+function benchKey(n) { const k = document.createElement('span'); k.className = 'cmpKey'; k.textContent = benchLetter(n); k.style.background = benchColor(n); k.title = (S.dets.info[n] || {}).label || n; return k; }
+function pct(v, d = 0) { return v == null ? '–' : (100 * v).toFixed(d) + ' %'; }
+function benchQuery() {
+  const q = new URLSearchParams({runs: benchSets().filter(benchOn).join(','), scope: $('benchScope').value, tol_ms: Number($('benchTol').value) || 0});
+  if (Number($('benchRate').value) > 0) q.set('rate', $('benchRate').value);
+  return q.toString();
+}
+async function fetchBench() {
+  const my = ++S.bench.inflight;
+  if (S.bench.key !== sessKey()) { S.bench.key = sessKey(); S.bench.data = null; }
+  renderBenchHead();
+  if (!benchSets().some(benchOn)) { S.bench.data = null; S.bench.error = benchSets().length ? 'Tick at least one algorithm.' : 'No SWR run in this recording yet. Run one with the form on the left, then another method or band under its own name.'; renderBench(); return; }
+  try { const d = await getJSON('/api/benchmark?' + benchQuery()); if (my !== S.bench.inflight) return; S.bench.data = d; S.bench.error = ''; }
+  catch (e) { if (my !== S.bench.inflight) return; S.bench.data = null; S.bench.error = e.message; }
+  renderBench();
+}
+function renderBenchHead() {
+  const l = S.labels, box = $('benchPick'); box.innerHTML = '';
+  $('benchLabels').textContent = l ? `Hand labels: ${l.source} (${l.yes} yes, ${l.no} no${l.unsure ? `, ${l.unsure} unsure` : ''}${l.unlabelled ? `, ${l.unlabelled} blank` : ''})` : 'No hand labels loaded for this recording.';
+  $('benchForget').hidden = !l; $('benchLoad').textContent = l ? 'Replace…' : 'Load hand labels…';
+  for (const n of benchSets()) {
+    const lab = document.createElement('label'), cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = benchOn(n);
+    cb.onchange = () => { S.bench.off[n] = !cb.checked; fetchBench(); };
+    lab.append(cb, benchKey(n), document.createTextNode(S.dets.info[n].label)); box.appendChild(lab);
+  }
+}
+function benchCell(tr, main, sub, title, cls) {
+  const td = document.createElement('td'); td.textContent = main; if (title) td.title = title; if (cls) td.className = cls;
+  if (sub) { const s = document.createElement('small'); s.textContent = sub; td.appendChild(s); }
+  tr.appendChild(td); return td;
+}
+function benchLat(tr, r, l) {
+  if (!r.latency_kind) return benchCell(tr, '–', 'offline', 'an offline detector looks both ways in time, so it has no detection latency');
+  if (!l) return benchCell(tr, '–', r.latency_kind);
+  return benchCell(tr, `${fmt(l.mean, 1)} ± ${fmt(l.sd, 1)} ms`, `median ${fmt(l.median, 1)} · ${l.n}${l.n < l.of ? ` of ${l.of}` : ''} · ${r.latency_kind}`,
+    `mean ± SD, from the labelled ripple start to the detection. ${r.latency_kind === 'recorded' ? 'Recorded: the rising edge of the online pulse.' : 'Simulated: when the causal algorithm would have fired, without the acquisition delay.'}` + (l.n < l.of ? ` ${l.of - l.n} have no measured start.` : ''));
+}
+function renderBench() {
+  const d = S.bench.data, t = $('benchTable'), scored = !!(d && d.labels && d.rows.length); t.innerHTML = '';
+  $('benchCsv').hidden = !scored; if (scored) $('benchCsv').href = '/api/benchmark.csv?' + benchQuery();
+  $('benchRow').hidden = !(d && d.rows.length); $('benchPlotSec').hidden = $('benchCandSec').hidden = !scored;
+  const note = [];
+  if (S.bench.error) note.push(S.bench.error);
+  if (d && !d.labels && d.scope === 'this') note.push('Without hand labels only the counts and the overlap between algorithms can be shown. Load the CSV from your review page to score them.');
+  if (d && d.scope === 'all') {
+    note.push(d.recordings.length ? `Pooled over ${d.recordings.length} recording${d.recordings.length > 1 ? 's' : ''}: ${d.recordings.join(', ')}.` : 'No recording under the folder has both hand labels and a run of every ticked algorithm.');
+    for (const x of d.skipped) note.push(`Left out ${x.key}: ${x.why}.`);
+    const mixed = d.rows.filter(r => r.mixed_params); if (mixed.length) note.push(`Not the same settings in every recording: ${mixed.map(r => r.label).join(', ')}.`);
+  }
+  if (d && d.restricted) note.push('Only the time ranges chosen in the Events tab are counted.');
+  if (scored) {
+    const low = d.rows.filter(r => r.reviewed_share != null && r.reviewed_share < 0.5);
+    if (low.length) note.push(`Less than half of the detections of ${low.map(r => benchLetter(r.name)).join(', ')} fall on a candidate you reviewed, so their “real ripples” figure describes only that part. The algorithms that proposed the candidates have an advantage in “ripples caught”.`);
+  }
+  $('benchNote').textContent = note.join('\n');
+  if (d && d.rows.length) {
+    const head = document.createElement('tr'), rate = d.rate ? fmt(d.rate, 1) : null;
+    const cols = [['', '', ''], ['Algorithm', '', ''], ['Detections', 'per minute', '']];
+    if (scored) cols.push(['Reviewed by you', 'share of detections', 'detections that fall on a candidate you labelled yes, no or unsure'],
+      ['Real ripples', 'precision, of those reviewed', 'of the candidates labelled yes or no that it found, the share labelled yes, with its 95 % interval'],
+      ['Ripples caught', 'recall', 'of the candidates labelled yes, the share it found, with its 95 % interval'],
+      ['Both combined', 'F1', 'harmonic mean of the two'],
+      ['Latency, confirmed ripples', 'mean ± SD from ripple start', ''], ['Latency, all reviewed detections', 'mean ± SD from ripple start', '']);
+    if (scored && rate) cols.push([`At ${rate} per min`, 'real · caught', 'with every threshold raised until the algorithm fires this often; – when it fires less often, or saves no score']);
+    for (const [a, b, c] of cols) { const th = document.createElement('th'); th.textContent = a; th.title = c; if (b) { const s = document.createElement('small'); s.textContent = b; th.appendChild(s); } head.appendChild(th); }
+    t.appendChild(head);
+    const ci = c => c ? `${Math.round(100 * c[0])}–${Math.round(100 * c[1])} %` : '';
+    for (const r of d.rows.slice().sort((a, b) => (b.f1 ?? -1) - (a.f1 ?? -1))) {
+      const tr = document.createElement('tr'), k = document.createElement('td'); k.appendChild(benchKey(r.name)); tr.appendChild(k);
+      const p = (S.dets.info[r.name] || {}).params || {};
+      benchCell(tr, r.label, [r.channel, p.low_hz != null ? `${p.low_hz}–${p.high_hz} Hz` : ''].filter(Boolean).join(' · '));
+      benchCell(tr, String(r.n_events), `${fmt(r.per_min, 1)} / min`);
+      if (scored) {
+        benchCell(tr, pct(r.reviewed_share), `${r.n_reviewed} of ${r.n_events}`, `if every detection you have not reviewed were false, real ripples would be ${pct(r.precision_floor)}`, r.reviewed_share != null && r.reviewed_share < 0.5 ? 'low' : '');
+        benchCell(tr, pct(r.precision), `${r.tp} of ${r.tp + r.fp} · ${ci(r.precision_ci)}`);
+        benchCell(tr, pct(r.recall), `${r.tp} of ${r.tp + r.fn} · ${ci(r.recall_ci)}`);
+        benchCell(tr, fmt(r.f1, 2));
+        benchLat(tr, r, r.latency_confirmed); benchLat(tr, r, r.latency_detected);
+        if (rate) { const a = r.at_rate; benchCell(tr, a ? `${pct(a.precision)} · ${pct(a.recall)}` : '–').style.whiteSpace = 'nowrap'; }
+      }
+      t.appendChild(tr);
+    }
+    const ag = $('benchAgree'); ag.innerHTML = '';
+    const hr = document.createElement('tr'); hr.appendChild(document.createElement('th')); for (const n of d.names) { const th = document.createElement('th'); th.style.textAlign = 'center'; th.appendChild(benchKey(n)); hr.appendChild(th); } ag.appendChild(hr);
+    d.names.forEach((n, i) => {
+      const tr = document.createElement('tr'), th = document.createElement('th'); th.appendChild(benchKey(n)); tr.appendChild(th);
+      d.names.forEach((m, j) => { const v = d.agreement[i][j], td = benchCell(tr, i === j ? '·' : pct(v), '', i === j ? '' : `${pct(v)} of ${benchLetter(n)}'s detections were also made by ${benchLetter(m)}`); if (i !== j && v) td.style.background = `color-mix(in srgb, var(--accent) ${Math.round(45 * v)}%, transparent)`; });
+      ag.appendChild(tr);
+    });
+  } else $('benchAgree').innerHTML = '';
+  renderBenchCand(); drawBench();
+}
+function drawBench() {
+  const d = S.bench.data; if (!d || !d.labels) return;
+  const p = evCanvas('benchPlot'); if (!p) return;
+  const {ctx, W, H} = p, M = {l: 48, r: 26, t: 12, b: 38}, pw = W - M.l - M.r, ph = H - M.t - M.b;
+  const sx = v => M.l + v * pw, sy = v => M.t + ph - v * ph;
+  ctx.font = '11px sans-serif'; ctx.lineWidth = 1;
+  for (const v of [0, .25, .5, .75, 1]) {
+    ctx.strokeStyle = TH.gridFaint; ctx.beginPath(); ctx.moveTo(M.l, Math.round(sy(v)) + .5); ctx.lineTo(M.l + pw, Math.round(sy(v)) + .5); ctx.moveTo(Math.round(sx(v)) + .5, M.t); ctx.lineTo(Math.round(sx(v)) + .5, M.t + ph); ctx.stroke();
+    ctx.fillStyle = TH.tick; ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.fillText(Math.round(v * 100) + ' %', M.l - 5, sy(v)); ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.fillText(Math.round(v * 100) + ' %', sx(v), M.t + ph + 5);
+  }
+  ctx.strokeStyle = TH.axis; ctx.strokeRect(M.l + .5, M.t + .5, pw, ph);
+  ctx.fillStyle = TH.label; ctx.fillText('ripples caught (recall)', M.l + pw / 2, M.t + ph + 21);
+  ctx.save(); ctx.translate(10, M.t + ph / 2); ctx.rotate(-Math.PI / 2); ctx.textBaseline = 'middle'; ctx.fillText('real ripples (precision)', 0, 0); ctx.restore();
+  for (const r of d.rows) {
+    const c = (d.curves[r.name] || []).filter(q => q.tp + q.fp >= 10); if (!c.length) continue;
+    ctx.strokeStyle = benchColor(r.name); ctx.lineWidth = 1.6; ctx.globalAlpha = .75; ctx.beginPath(); c.forEach((q, i) => i ? ctx.lineTo(sx(q.recall), sy(q.precision)) : ctx.moveTo(sx(q.recall), sy(q.precision))); ctx.stroke(); ctx.globalAlpha = 1;
+  }
+  for (const r of d.rows) {
+    if (r.precision == null || r.recall == null) continue;
+    const x = sx(r.recall), y = sy(r.precision); ctx.fillStyle = benchColor(r.name); ctx.beginPath(); ctx.arc(x, y, 8, 0, 7); ctx.fill(); ctx.strokeStyle = TH.bg; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = TH.bg; ctx.font = 'bold 10px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(benchLetter(r.name), x, y + .5);
+  }
+}
+function renderBenchCand() {
+  const d = S.bench.data, box = $('benchCand'), head = box.querySelector('thead'), body = box.querySelector('tbody'); head.innerHTML = body.innerHTML = '';
+  if (!d || !d.labels) return;
+  const how = $('benchShow').value, n = d.names.length, all = d.scope === 'all', MAX = 500;
+  const list = d.candidates.filter(c => how === 'false' ? c.label === 'no' && c.by.length : c.label === 'yes' && (how === 'yes' || (how === 'missed' ? !c.by.length : c.by.length && c.by.length < n)));
+  $('benchCount').textContent = `${list.length}${list.length > MAX ? `, the first ${MAX} shown` : ''}` + (all ? '' : ' · click one to see it in Explore');
+  box.hidden = !list.length; if (!list.length) return;
+  const tr = document.createElement('tr'); for (const h of [...(all ? ['recording'] : []), 'time (s)', 'length (ms)']) { const th = document.createElement('th'); th.textContent = h; tr.appendChild(th); }
+  for (const m of d.names) { const th = document.createElement('th'); th.appendChild(benchKey(m)); tr.appendChild(th); } head.appendChild(tr);
+  for (const c of list.slice(0, MAX)) {
+    const row = document.createElement('tr'); if (all) benchCell(row, d.recordings[c.recording]);
+    benchCell(row, c.peak.toFixed(3)); benchCell(row, fmt(1000 * (c.end - c.start), 0));
+    for (const m of d.names) benchCell(row, c.by.includes(m) ? '✓' : '', '', `${c.by.includes(m) ? 'detected' : 'not detected'} by ${(S.dets.info[m] || {}).label || m}`);
+    if (all) row.style.cursor = 'default'; else row.onclick = () => { for (const m of d.names) S.dets.shown.add(m); goExplore(c.peak, 0.5); };
+    body.appendChild(row);
+  }
+}
+async function loadLabelFile(file) {
+  if (!file) return;
+  try { S.labels = (await postJSON('/api/labels', {text: await file.text(), name: file.name})).labels; setStatus(`hand labels loaded: ${file.name}`); fetchBench(); }
+  catch (e) { setStatus(e.message, true); S.bench.error = e.message; renderBench(); }
+}
 
 // ---------------------------------------------------------------- which event sets the Events tab handles
 // SWR runs live in the SWR tab until they are imported; the import is remembered per recording and stream.
@@ -3303,6 +3503,11 @@ $('evGain').oninput = e => { S.ev.gain = Number(e.target.value); drawEventPanels
 for (const id of ['cmpA', 'cmpB', 'cmpTol', 'cmpCausal']) $(id).onchange = fetchCompare;
 $('swrDet').onchange = () => { S.swr.det = $('swrDet').value; S.swr.params = null; fillSwrForm(); };
 for (const b of document.querySelectorAll('.swrBand')) b.onclick = () => setSwrBand(Number(b.dataset.lo), Number(b.dataset.hi));
+document.querySelectorAll('#swrMode button').forEach(b => b.onclick = () => setSwrMode(b.dataset.mode === 'cmp'));
+$('benchLoad').onclick = () => $('benchFile').click(); $('benchFile').onchange = () => { loadLabelFile($('benchFile').files[0]); $('benchFile').value = ''; };
+$('benchForget').onclick = async () => { if (!confirm('Remove the hand labels kept with this recording? Your original file is not touched.')) return; try { S.labels = (await postJSON('/api/labels', {remove: true})).labels; fetchBench(); } catch (e) { setStatus(e.message, true); } };
+for (const id of ['benchScope', 'benchRate', 'benchTol']) $(id).onchange = fetchBench; $('benchShow').onchange = renderBenchCand;
+window.addEventListener('resize', () => { if (S.tab === 'swr' && S.bench.on) drawBench(); });
 $('swrRun').onclick = runSwr; $('swrBatch').onclick = runSwrBatch;
 $('swrChanCheck').onclick = async () => { await checkChannels(); renderSwrChannels(); };
 $('swrScan').addEventListener('mousemove', ev => { const h = swrScanAt(ev); if (!h) return; setStatus(`${fmt(h.t, 2)} s · local z ${h.z == null ? '–' : fmt(h.z, 1)} · probe-wide z ${h.g == null ? '–' : fmt(h.g, 1)}` + (h.hit ? ` · ${h.hit.set} event at ${fmt(h.hit.e.peak, 3)} s` + (h.hit.e.reason ? ` (${h.hit.e.reason.replace(/_/g, ' ')})` : '') + (h.hit.e.burst_hz != null ? `, adds ${fmt(h.hit.e.burst_hz, 0)} Hz` : '') : '')); });
