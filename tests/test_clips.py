@@ -33,7 +33,7 @@ def rec(tmp_path):
 def test_raw_is_the_recorded_samples_and_layers_match_the_viewer(rec):
     layer = {"analysis": "filtered", "channels": "CH2", "params": {"low_hz": 100, "high_hz": 200}}
     c, = clips.extract(rec, {"clips": [{"t0": 94.5, "t1": 95.5}], "channels": "CH3,CH1", "layers": [layer], "events": ["TTL3 on"]})
-    i = slice(4500, 5501)
+    i = slice(4500, 5500)
     assert c.channels == ["CH3", "CH1"] and c.fs == 1000.0 and np.array_equal(c.t, rec.t[i])
     assert np.array_equal(c.raw, (rec.data[i][:, [2, 0]] * 0.195).astype(np.float32))
     y = c.layers[0]["traces"][0].y
@@ -75,11 +75,11 @@ def test_files_read_back_and_the_recipe_runs_again(rec, tmp_path):
     d = tmp_path / "fig_1"
     assert out["dir"] == str(d) and sorted(p.name for p in d.iterdir()) == sorted(out["files"])
     z, m = np.load(d / "ripple_95.000.npz"), loadmat(d / "ripple_95.000.mat")
-    assert z["raw"].shape == (151, 3) and float(z["zero"]) == 95.0 and list(z["events_set"]) == ["mine"]
+    assert z["raw"].shape == (150, 3) and float(z["zero"]) == 95.0 and list(z["events_set"]) == ["mine"]
     assert np.array_equal(m["raw"], z["raw"]) and [str(x[0]) for x in m["channels"].ravel()] == ["CH1", "CH2", "CH3"]
-    assert z["layer1_y"].shape == (151, 2) and z["layer2_map_z"].shape == (z["layer2_map_f"].size, z["layer2_map_t"].size)
+    assert z["layer1_y"].shape == (150, 2) and z["layer2_map_z"].shape == (z["layer2_map_f"].size, z["layer2_map_t"].size)
     rows = list(csv.reader(open(d / "ripple_95.000_raw.csv")))
-    assert rows[0] == ["time_s", "rel_s", "CH1 (uV)", "CH2 (uV)", "CH3 (uV)"] and len(rows) == 152
+    assert rows[0] == ["time_s", "rel_s", "CH1 (uV)", "CH2 (uV)", "CH3 (uV)"] and len(rows) == 151
     assert np.allclose(np.array(rows[1:], float)[:, 2:], z["raw"], rtol=1e-6) and abs(float(rows[1][1]) + 0.1) < 1e-6
     assert "<text" in (d / "figure.svg").read_text()                      # editable text, not outlines
     again = clips.export(rec, json.loads((d / "clips.json").read_text()), "fig 1", tmp_path, ("npz",))
@@ -114,7 +114,7 @@ def test_another_stream_comes_on_the_same_clock(tmp_path):
     c, = clips.extract(ts, {"clips": [{"t0": a, "t1": a + 1}], "streams": [{"stream": other}]})
     s = c.streams[0]
     ref = dio.load(ts.source, stream=other)
-    k = (ref.t >= a) & (ref.t <= a + 1)
+    k = (ref.t >= a - 0.4 / ref.fs) & (ref.t < a + 1 - 0.4 / ref.fs)
     assert k.any() and np.array_equal(s["t"], ref.t[k]) and np.allclose(s["data"][:, 0], ref.channel(0)[k])
     assert clips.render([c], fmt="svg")
 
@@ -152,3 +152,36 @@ def test_saved_clips_survive_a_missing_analysis(rec):
         assert clips.load(rec)["clips"] == r["clips"] and clips.load(rec)["layers"] == []
     finally:
         analysis.REGISTRY["psd"] = fn
+
+
+def test_periods_of_one_length_have_the_same_samples_and_layers_follow():
+    fs = 30000.0
+    t = 27.3004 + np.arange(int(fs * 8)) / fs
+    ts = dio.TimeSeries(t, np.random.default_rng(0).normal(size=(t.size, 1)), ["CH1"], fs, units=["uV"])
+    ev = [{"start": p, "end": p, "peak": p} for p in (28.973217, 30.0388, 31.0204, 32.848377, 33.9492)]
+    out = clips.extract(ts, {"clips": clips.around(ev), "layers": [{"analysis": "filtered"}]})
+    assert {c.t.size for c in out} == {6000} and all(np.array_equal(c.layers[0]["traces"][0].x, c.t) for c in out)
+    end, = clips.extract(ts, {"clips": [{"t0": 35, "t1": 99}]})
+    assert end.t[-1] == t[-1]
+
+
+def test_an_extent_that_only_touches_the_clip_is_not_in_it():
+    e = lambda a, b: {"start": a, "end": b, "peak": a}
+    assert [x["start"] for x in clips._within([e(1, 2), e(1, 2.1), e(2, 2), e(3, 4)], "s", 2, 3)] == [1, 2]
+
+
+def test_bad_channels_in_the_recipe_are_interpolated_in_the_csd():
+    ts, layout, *_ = cc.make_laminar(dur=12.0)
+    ts.data = ts.data.copy()
+    ts.data[:, 8] *= 40                                                    # one broken contact swamps the second derivative
+    recipe = {"clips": [{"t0": 9.9, "t1": 10.1}], "layers": [{"analysis": "csd_map"}]}
+    top = lambda r: np.percentile(np.abs(clips.extract(ts, r, layout=layout)[0].layers[0]["traces"][0].z), 99)
+    c, = clips.extract(ts, {**recipe, "bad": ["CH9"]}, layout=layout)
+    assert "CH9" not in c.channels and c.bad == ["CH9"] and layout["bad"] == []
+    assert top({**recipe, "bad": ["CH9"]}) < 0.2 * top(recipe)
+
+
+def test_legend_names_are_short_but_distinct():
+    b, l = "Ripple Detector BroadbandStream-B TTL8 on (Record Node 121)", "Ripple Detector LFPStream-B TTL8 on (Record Node 121)"
+    assert clips._short_names([b, "TTL3 on"], {"TTL3 on": "LED"}) == {b: "Ripple Detector TTL8 on", "TTL3 on": "LED"}
+    assert clips._short_names([b, l], None) == {b: b, l: l}

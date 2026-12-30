@@ -12,6 +12,8 @@ with them::
         "streams": [{"stream": "IMUStream-A", "channels": "all"}],     # another stream of the same recording
         "events": ["TTL3 on"], "detections": ["swr_nss"], "spikes": "units",
         "marks": {"confirmed": [{"start": 109.95, "end": 110.0, "peak": 109.97}]},     # your own events
+        "bad": ["A_CH21"],                      # beside those flagged in the viewer: interpolated in the CSD
+        "labels": {"TTL3 on": "LED"},           # what the figure's legend calls an event set
     }
     out = export(ts, recipe, "fig2", formats=("npz", "csv", "svg"))
 
@@ -52,8 +54,8 @@ FIGURE_FORMATS = ("svg", "pdf", "png")
 MAX_VALUES = 300_000_000          # samples x channels in one clip: above this it is a copy of the recording, not a clip
 FIGURE_MAX_CLIPS = 12
 FIGURE = {"width_mm": 180.0, "height_mm": 0.0, "font_pt": 7.0, "line_pt": 0.5, "gain": 1.0, "scale_bars": True}
-RECIPE = {"clips": [], "channels": "kind:headstage", "order": "recorded", "skip_bad": True, "resample_hz": 0.0,
-          "layers": [], "streams": [], "events": [], "detections": [], "spikes": "", "marks": {}, "figure": FIGURE}
+RECIPE = {"clips": [], "channels": "kind:headstage", "order": "recorded", "skip_bad": True, "bad": [], "resample_hz": 0.0,
+          "layers": [], "streams": [], "events": [], "detections": [], "spikes": "", "marks": {}, "labels": {}, "figure": FIGURE}
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +96,8 @@ def normalise(ts: TimeSeries, recipe: dict) -> dict:
                       "on": bool(c.get("on", True))})
     r["clips"] = clips
     ts.select(r["channels"])
+    if r["bad"]:
+        r["bad"] = ts.select(r["bad"])
     for layer in r["layers"]:
         if layer.get("analysis") not in _an.REGISTRY:
             raise KeyError(f"unknown analysis {layer.get('analysis')!r}")
@@ -179,6 +183,7 @@ class Clip:
     spikes: list[dict] = field(default_factory=list)    # {group, times}
     gaps: list[list[float]] = field(default_factory=list)   # samples the acquisition dropped: [last before, first after]
     left_out: list[str] = field(default_factory=list)   # bad channels a group choice skipped
+    bad: list[str] = field(default_factory=list)        # every channel treated as bad (a CSD interpolates them)
 
 
 def _slug(s: str) -> str:
@@ -186,8 +191,11 @@ def _slug(s: str) -> str:
 
 
 def _cut(ts: TimeSeries, t0: float, t1: float, names: list[str], resample_hz: float = 0.0):
-    """(t, data, fs, gaps): samples with t0 <= t <= t1, as recorded or low-passed and decimated."""
-    lo, hi = int(np.searchsorted(ts.t, t0, "left")), int(np.searchsorted(ts.t, t1, "right"))
+    """(t, data, fs, gaps): the samples from t0 up to, not including, t1, as recorded or low-passed and decimated.
+    Both ends go to the nearest sample, so periods of one length give the same number of samples."""
+    lo, hi = int(ts.index_of(t0)), int(ts.index_of(t1))
+    if t1 >= ts.t[-1]:
+        hi = ts.n
     if hi <= lo:
         raise ValueError(f"no samples between {t0:g} and {t1:g} s")
     if (hi - lo) * len(names) > MAX_VALUES:
@@ -216,13 +224,15 @@ def _trim(tr: _an.Trace, t0: float, t1: float) -> _an.Trace:
 
 
 def _layer(ts: TimeSeries, spec: dict, key: str, channel: str, t0: float, t1: float, layout: dict | None) -> dict:
+    """One analysis on one channel, for the clip whose first and last samples are at ``t0`` and ``t1``."""
     an = _an.REGISTRY[spec["analysis"]]
     params = an.coerce(spec.get("params") or {})
     kw = {**params, "layout": layout} if an.wants_layout else params
     lo, hi = _an.padded_bounds(ts, t0, t1)
     res = an.fn(ts.window(ts.t[lo], ts.t[hi - 1]), channel, **kw)
     if res.domain == "time":
-        traces = [_trim(tr, t0, t1) for tr in res.traces]
+        half = 0.5 / ts.fs if ts.fs else 0.0
+        traces = [_trim(tr, t0 - half, t1 + half) for tr in res.traces]
     else:                                          # a spectrum describes the clip, not its surroundings
         res = an.fn(ts.window(t0, t1), channel, **kw)
         traces = res.traces
@@ -236,7 +246,7 @@ def _within(events: Iterable[dict], name: str, t0: float, t1: float) -> list[dic
     for e in events:
         a = float(e.get("start", e.get("peak")))
         b = float(e.get("end", a))
-        if a <= t1 and b >= t0:
+        if (a < t1 and b > t0) or (a == b and t0 <= a <= t1):      # an extent that only touches the edge is outside
             out.append({"set": name, "start": a, "end": b, "peak": float(e.get("peak", a)), "label": str(e.get("label", ""))})
     return out
 
@@ -248,7 +258,8 @@ def extract(ts: TimeSeries, recipe: dict, *, layout: dict | None = None, event_s
     r = normalise(ts, recipe)
     if layout is None:
         layout = probe_layout(ts)
-    bad = set(layout.get("bad") or [])
+    layout = {**layout, "bad": list(dict.fromkeys([*(layout.get("bad") or []), *r["bad"]]))}
+    bad = set(layout["bad"])
     if r["detections"] and event_sets is None:
         event_sets = {**_det.load_results(ts), **_det.online_detections(ts, _det.load_pulse_settings(ts).get("merge_ms", 0.0))}
     names, left_out = ts.select(r["channels"]), []
@@ -284,12 +295,12 @@ def extract(ts: TimeSeries, recipe: dict, *, layout: dict | None = None, event_s
             progress(i / len(todo), c["name"])
         t0, t1 = c["t0"], c["t1"]
         t, raw, fs, gaps = _cut(ts, t0, t1, names, r["resample_hz"])
-        clip = Clip(c["name"], c["file"], t0, t1, c["zero"], t, raw, names, [ts.unit(n) for n in names], fs, gaps=gaps, left_out=left_out)
+        clip = Clip(c["name"], c["file"], t0, t1, c["zero"], t, raw, names, [ts.unit(n) for n in names], fs, gaps=gaps, left_out=left_out, bad=sorted(bad))
         for k, spec in enumerate(r["layers"], 1):
             multi = _an.REGISTRY[spec["analysis"]].multichannel
             want = ts.select(spec["channels"]) if spec.get("channels") else names
             for ch in (want[:1] if multi else want):
-                clip.layers.append(_layer(ts, spec, f"layer{k}", ch, t0, t1, layout))
+                clip.layers.append(_layer(ts, spec, f"layer{k}", ch, float(t[0]), float(t[-1]), layout))
         for name, o, chans in others:
             a, b = float(o.t[0]), float(o.t[-1])
             if t1 < a or t0 > b:
@@ -468,7 +479,15 @@ def _num(v: float) -> str:
     return f"{v:.6g}"
 
 
-def figure(clips: list[Clip], style: dict | None = None):
+def _short_names(sets: list[str], labels: dict[str, str] | None) -> dict[str, str]:
+    """Legend names: the given ones, else the set's own without the stream and Record Node an Open Ephys line carries,
+    as long as that leaves them distinct."""
+    short = {s: re.sub(r" \S*Stream\S*(?= TTL)| \(Record Node \d+\)$", "", s) for s in sets}
+    out = {s: v if list(short.values()).count(v) == 1 else s for s, v in short.items()}
+    return {s: str((labels or {}).get(s) or out[s]) for s in sets}
+
+
+def figure(clips: list[Clip], style: dict | None = None, labels: dict[str, str] | None = None):
     """The clips side by side as a matplotlib Figure: the raw traces (overlays on top of them at the same scale), then
     one row per layer and stream. Every row shares its scale across the clips and a second is equally long in each, so
     they can be compared. Traces keep the extremes of every pixel, not every sample; the data files hold them all."""
@@ -480,7 +499,7 @@ def figure(clips: list[Clip], style: dict | None = None):
     if len(clips) > FIGURE_MAX_CLIPS:
         raise ValueError(f"a figure takes at most {FIGURE_MAX_CLIPS} clips side by side; {len(clips)} are selected")
     with mpl.rc_context(_rc(st)):
-        return _draw(clips, st, Figure)
+        return _draw(clips, st, Figure, labels)
 
 
 def _rc(st: dict) -> dict:
@@ -492,7 +511,7 @@ def _rc(st: dict) -> dict:
             "svg.fonttype": "none", "pdf.fonttype": 42, "axes.spines.top": False, "axes.spines.right": False}
 
 
-def _draw(clips: list[Clip], st: dict, Figure):
+def _draw(clips: list[Clip], st: dict, Figure, labels: dict[str, str] | None = None):
     ref = clips[0]
     longest = max(c.t1 - c.t0 for c in clips)
     k, tunit = (1e3, "ms") if longest <= 2.0 else (1.0, "s")
@@ -505,6 +524,7 @@ def _draw(clips: list[Clip], st: dict, Figure):
     colour = {key: SERIES[i % len(SERIES)] for i, key in enumerate(keys)}
     sets = list(dict.fromkeys(e["set"] for c in clips for e in c.events))
     ev_colour = {s: SERIES[::-1][i % len(SERIES)] for i, s in enumerate(sets)}
+    shown = _short_names(sets, labels)
     rows: list[dict] = [{"kind": "raw", "n": len(ref.channels)}]
     overlays = []
     for key in keys:
@@ -605,8 +625,11 @@ def _draw(clips: list[Clip], st: dict, Figure):
             for e in c.events:
                 col = ev_colour[e["set"]]
                 if e["end"] > e["start"]:
-                    if r["kind"] != "image":           # a wash over a heat map would change its colours
-                        ax.axvspan(*rel(c, [max(e["start"], c.t0), min(e["end"], c.t1)]), color=col, alpha=0.15, lw=0, zorder=0)
+                    span = rel(c, [max(e["start"], c.t0), min(e["end"], c.t1)])
+                    if r["kind"] == "image":           # a wash would change the map's colours: a bar above it instead
+                        ax.plot(span, [1.02, 1.02], color=col, alpha=0.6, lw=1.5, transform=ax.get_xaxis_transform(), clip_on=False, solid_capstyle="butt")
+                    else:
+                        ax.axvspan(*span, color=col, alpha=0.15, lw=0, zorder=0)
                 elif c.t0 <= e["start"] <= c.t1:
                     ax.axvline(float(rel(c, e["start"])), color=col, lw=0.6, ls=(0, (3, 2)), zorder=1)
             if bars or ri != last_time:
@@ -628,7 +651,7 @@ def _draw(clips: list[Clip], st: dict, Figure):
     handles = [Line2D([], [], color=colour[key], lw=1, label=label[key]) for key in overlays]
     for s in sets:
         span = any(e["end"] > e["start"] for c in clips for e in c.events if e["set"] == s)
-        handles.append(Patch(color=ev_colour[s], alpha=0.3, lw=0, label=s) if span else Line2D([], [], color=ev_colour[s], lw=0.8, ls=(0, (3, 2)), label=s))
+        handles.append(Patch(color=ev_colour[s], alpha=0.3, lw=0, label=shown[s]) if span else Line2D([], [], color=ev_colour[s], lw=0.8, ls=(0, (3, 2)), label=shown[s]))
     if handles:
         fig.legend(handles=handles, loc="outside upper left", ncols=min(len(handles), 4), frameon=False, handlelength=1.4)
     return fig
@@ -714,6 +737,9 @@ def _image_row(fig, axs, clips, r, rel) -> None:
     else:
         vmin, vmax = (float(v) for v in np.percentile(vals, [1, 99]))
     cmap = LinearSegmentedColormap.from_list("sink_source", ["#1c5cab", "#efefef", "#b3282d"]) if div else "viridis"
+    unit, scale = trs[0][1].zlabel, 1.0
+    if unit.startswith("µV") and max(abs(vmin), abs(vmax)) >= 1e4:      # no "1e6" floating over the colour bar
+        unit, scale = "mV" + unit[2:], 1e-3
     im = None
     for ci, (ax, c, (la, tr, lines)) in enumerate(zip(axs, clips, trs)):
         f, z, x = np.asarray(tr.f, float), np.asarray(tr.z, float), np.asarray(tr.x, float)
@@ -723,7 +749,7 @@ def _image_row(fig, axs, clips, r, rel) -> None:
             b = z[:, :m].reshape(f.size, -1, q)
             z, x = (b.mean(axis=2) if div else b.max(axis=2)), x[:m].reshape(-1, q).mean(axis=1)
         if x.size > 1 and f.size > 1:
-            im = ax.pcolormesh(rel(c, x), f, z, cmap=cmap, vmin=vmin, vmax=vmax, shading="nearest", rasterized=True)
+            im = ax.pcolormesh(rel(c, x), f, z * scale, cmap=cmap, vmin=vmin * scale, vmax=vmax * scale, shading="nearest", rasterized=True)
         for t in lines:
             ax.plot(rel(c, t.x), t.y, lw=0.4, color=INK)
         if tr.log_f:
@@ -736,18 +762,18 @@ def _image_row(fig, axs, clips, r, rel) -> None:
             ax.set_ylabel(la["ylabel"].replace("frequency (Hz)", "Hz").replace("height above tip", "height"))
     if im is not None:
         cb = fig.colorbar(im, ax=list(axs), aspect=12, pad=0.01, fraction=0.05)
-        cb.set_label(trs[0][1].zlabel)
+        cb.set_label(unit)
         cb.outline.set_visible(False)
 
 
 
-def render(clips: list[Clip], style: dict | None = None, fmt: str = "png", dpi: int = 300) -> bytes:
+def render(clips: list[Clip], style: dict | None = None, fmt: str = "png", dpi: int = 300, labels: dict[str, str] | None = None) -> bytes:
     """The figure as file contents. SVG and PDF keep the text as text and the traces as paths, for Illustrator or Inkscape."""
     import matplotlib as mpl
     buf = _io.BytesIO()
     st = {**FIGURE, **(style or {})}
     with _RENDER, mpl.rc_context(_rc(st)):
-        figure(clips, st).savefig(buf, format=fmt, dpi=dpi, facecolor="white")
+        figure(clips, st, labels).savefig(buf, format=fmt, dpi=dpi, facecolor="white")
     return buf.getvalue()
 
 
@@ -796,7 +822,7 @@ def _provenance(ts: TimeSeries, r: dict, clips: list[Clip], files: list[str]) ->
         ver = None
     ref = clips[0]
     return {"recipe": r, "recording": str(relative(ts.source)) if ts.source and ts.source != "synthetic" else ts.source, "stream": ts.stream,
-            "fs_recorded": ts.fs, "fs_exported": ref.fs, "channels": ref.channels, "units": ref.units, "bad_channels_left_out": ref.left_out,
+            "fs_recorded": ts.fs, "fs_exported": ref.fs, "channels": ref.channels, "units": ref.units, "bad_channels": ref.bad, "bad_channels_left_out": ref.left_out,
             "layers": [{k: la[k] for k in ("key", "analysis", "label", "params", "channel")} for la in ref.layers],
             "gaps": {c.file: c.gaps for c in clips if c.gaps}, "signal_chain": ts.recording_meta.get("signal_chain") or [],
             "files": files, "ephys_core": ver, "created": datetime.now(timezone.utc).isoformat(timespec="seconds")}
@@ -821,7 +847,7 @@ def export(ts: TimeSeries, recipe: dict, name: str = "clips", out_dir: str | Pat
         raise ValueError(f"a figure takes at most {FIGURE_MAX_CLIPS} clips side by side; select fewer, or export only the data")
     say = progress or (lambda f, m: None)
     clips = extract(ts, r, layout=layout, event_sets=event_sets, progress=lambda f, m: say(0.5 * f, m))
-    images = {f: render(clips, r["figure"], f) for f in figs}      # before any file is written, so a failure leaves nothing behind
+    images = {f: render(clips, r["figure"], f, labels=r["labels"]) for f in figs}      # before any file is written, so a failure leaves nothing behind
     base = Path(out_dir) if out_dir is not None else clips_dir(ts)
     folder, k = base / _slug(name), 2
     while folder.exists() and not overwrite:

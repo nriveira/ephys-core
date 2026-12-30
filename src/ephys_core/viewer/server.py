@@ -444,7 +444,7 @@ class DataServer(ThreadingHTTPServer):
         sets = dict(self.detections)
         if action == "preview":
             clips = _clips.extract(ts, recipe, layout=layout, event_sets=sets)
-            return {"png": base64.b64encode(_clips.render(clips, recipe.get("figure"), "png", 200)).decode(), "clips": len(clips)}
+            return {"png": base64.b64encode(_clips.render(clips, recipe.get("figure"), "png", 200, recipe.get("labels"))).decode(), "clips": len(clips)}
         _clips.normalise(ts, recipe)               # a bad recipe is an answer now, not a failed job later
 
         def fn(progress):
