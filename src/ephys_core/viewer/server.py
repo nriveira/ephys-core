@@ -53,6 +53,11 @@ Pure standard library. Endpoints (all JSON unless noted):
                                 into one event (a stimulator firing on both edges records each stimulus twice)
     POST /api/channels          {"check": true} recompute; {"bad": [...]} / {"good": [...]} manual overrides; {"reset": true}
     POST /api/layers            {"det": "swr", ...params} estimate layers from that detection's CSD; {"remove": true}
+    GET  /api/clips             the recording's clips and export settings (a recipe, see ephys_core.clips), its other streams
+    POST /api/clips             {"recipe": {...}, "recording": key} save them
+    POST /api/clips/around      {"det": name} or {"csv": text, "label": "yes"}, "pre_ms", "post_ms", "align"  one clip per event
+    POST /api/clips/preview     {"recipe"} the figure as it would be exported -> {"png": base64}
+    POST /api/clips/export      {"recipe", "name", "formats"} write data and figure files as a job
     GET  /api/events            ?t0=&t1=&points=   recorded event times (TTL, messages)
     GET  /api/live?since=N      traces published by running code, if newer than N
     POST /api/live              publish a trace {"name","x","y","kind"} from another process
@@ -71,6 +76,8 @@ script and publish intermediate results with ``server.store.publish``.
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import math
 import os
@@ -87,6 +94,7 @@ import numpy as np
 
 from .. import analysis as _an
 from .. import channels as _chan
+from .. import clips as _clips
 from .. import csd as _csd
 from .. import detect as _det
 from .. import features as _feat
@@ -100,7 +108,8 @@ from .. import swr as _swr  # noqa: F401  (registers the laminar SWR detector)
 from .. import triggered as _trig
 from .dialog import available as dialog_available, pick_folder, remember_root
 from ..io import TimeSeries, find_extra_channels, load
-from ..probe import Probe, auto_probe, load_probe
+from ..probe import Probe, auto_probe, depth_order, load_probe
+from ..signal import decimate_minmax
 
 VIEWER_HTML = Path(__file__).with_name("index.html")
 
@@ -114,8 +123,6 @@ CODE_MTIME_AT_START = _code_mtime()   # the viewer page is re-read on every load
 DEFAULT_POINTS = 3000
 IMAGE_MAX_COLS = 1200
 IMAGE_MAX_ROWS = 160
-WINDOW_PAD_S = 1.0        # seconds of context computed either side of the visible window
-WINDOW_PAD_FRAC = 0.1     # or this fraction of the window, whichever is larger
 CACHE_SIZE = 256
 MULTI_MAX_SAMPLES = 3_000_000   # per-channel window cap for non-raw analyses across many channels
 DATA_SUFFIXES = (".csv", ".tsv", ".npy", ".npz")
@@ -125,23 +132,6 @@ SCAN_MAX_DEPTH = 6
 # ---------------------------------------------------------------------------
 # Decimation and JSON helpers
 # ---------------------------------------------------------------------------
-
-def decimate_minmax(x: np.ndarray, y: np.ndarray, max_points: int) -> tuple[np.ndarray, np.ndarray]:
-    """Keep the min and max of each bucket so spikes survive downsampling. NaN gaps are preserved."""
-    n = x.size
-    if n <= max_points or max_points < 4:
-        return x, y
-    stride = int(math.ceil(n / (max_points // 2)))
-    n_buckets = int(math.ceil(n / stride))
-    pad = stride * n_buckets - n                       # always < stride, so no bucket is empty
-    ypad = np.concatenate([y, np.full(pad, np.nan)]).reshape(n_buckets, stride)
-    nan = np.isnan(ypad)
-    lo = np.argmin(np.where(nan, np.inf, ypad), axis=1) + np.arange(n_buckets) * stride
-    hi = np.argmax(np.where(nan, -np.inf, ypad), axis=1) + np.arange(n_buckets) * stride
-    idx = np.unique(np.concatenate([lo, hi]))
-    idx = idx[idx < n]
-    return x[idx], y[idx]
-
 
 def _jsonable(arr: np.ndarray | None) -> list | None:
     if arr is None:
@@ -422,6 +412,46 @@ class DataServer(ThreadingHTTPServer):
         self.sections = _sec.save(self.ts, ranges)
         self.sections_rev += 1
         return self.sections_json()
+
+    # -- clips for figures (Explore tab) -----------------------------------------------
+    def recording_key(self) -> str:
+        return f"{self.ts.source}|{self.ts.stream}"
+
+    def clips_json(self) -> dict:
+        streams = [s for s in (self.ts.recording_meta.get("stream_channels") or {}) if s and s != self.ts.stream]
+        return {"recipe": _clips.load(self.ts), "recording": self.recording_key(), "streams": streams,
+                "can_draw": _clips.can_draw(), "max_figure_clips": _clips.FIGURE_MAX_CLIPS, "dir": str(_clips.clips_dir(self.ts))}
+
+    def clips_post(self, action: str, body: dict) -> dict:
+        """The page sends the recording it is showing: another tab may have opened a different one meanwhile."""
+        if body.get("recording") not in (None, self.recording_key()):
+            raise ValueError("another recording was opened in the meantime; reload the page")
+        ts, layout = self.ts, self.probe_layout()
+        if action == "around":
+            pre, post, align = float(body.get("pre_ms", 100)), float(body.get("post_ms", 100)), body.get("align", "peak")
+            if "csv" in body:
+                name = body.get("name") or "events"
+                events = _clips.read_events(io.StringIO(body["csv"]), body.get("label", "yes"))
+                inside = [e for e in events if ts.t[0] <= e["peak"] <= ts.t[-1]]
+                return {"clips": _clips.around(inside, pre, post, align, name), "marks": {name: inside}, "outside": len(events) - len(inside)}
+            if body.get("det") not in self.detections:
+                raise KeyError(f"no event set {body.get('det')!r}")
+            events = self.restrict(self.detections[body["det"]])["events"]
+            return {"clips": _clips.around(events, pre, post, align, body.get("name") or body["det"]), "marks": {}, "outside": 0}
+        recipe = body["recipe"]
+        if action == "save":
+            return {"recipe": _clips.save(ts, recipe)}
+        sets = dict(self.detections)
+        if action == "preview":
+            clips = _clips.extract(ts, recipe, layout=layout, event_sets=sets)
+            return {"png": base64.b64encode(_clips.render(clips, recipe.get("figure"), "png", 200)).decode(), "clips": len(clips)}
+        _clips.normalise(ts, recipe)               # a bad recipe is an answer now, not a failed job later
+
+        def fn(progress):
+            out = _clips.export(ts, recipe, body.get("name") or "clips", formats=body.get("formats") or ("npz", "svg"),
+                                layout=layout, event_sets=sets, progress=progress)
+            return {"clips": out["clips"], "files": len(out["files"]), "folder": out["dir"]}
+        return {"job": self.start_job("clip export", fn)}
 
     # -- jobs (long-running detections) ------------------------------------------
     def start_job(self, kind: str, fn) -> str:
@@ -844,12 +874,7 @@ class DataServer(ThreadingHTTPServer):
 
     def depth_order(self, names: list[str]) -> list[str]:
         """Shallow to deep (top of the screen = top of the probe), by shank then y; unmapped last."""
-        lay = self.probe_layout()
-        if not lay:
-            return names
-        pos = {c["name"]: (c["shank"], -c["y_um"], c["x_um"]) for c in lay["contacts"]}
-        mapped = [n for n in names if n in pos]
-        return sorted(mapped, key=lambda n: pos[n]) + [n for n in names if n not in pos]
+        return depth_order(names, self.probe_layout())
 
     def meta(self) -> dict:
         return {
@@ -980,11 +1005,7 @@ class DataServer(ThreadingHTTPServer):
         ts = self.ts
         lo, hi = 0, ts.n
         if t0 is not None or t1 is not None:
-            a = ts.t[0] if t0 is None else t0
-            b = ts.t[-1] if t1 is None else t1
-            pad = max(WINDOW_PAD_S, WINDOW_PAD_FRAC * (b - a))
-            lo = int(np.searchsorted(ts.t, a - pad, "left"))
-            hi = int(np.searchsorted(ts.t, b + pad, "right"))
+            lo, hi = _an.padded_bounds(ts, ts.t[0] if t0 is None else t0, ts.t[-1] if t1 is None else t1)
         key = (name, channel, tuple(sorted(params.items())), lo, hi)
         with self._cache_lock:
             hit = self._cache.get(key)
@@ -1001,26 +1022,7 @@ class DataServer(ThreadingHTTPServer):
         return res
 
     def resolve_channels(self, spec: str) -> list[str]:
-        ts = self.ts
-        spec = (spec or "all").strip()
-        if spec in ("all", "*"):
-            return list(ts.names)
-        if spec.startswith("unit:"):
-            unit = spec[5:]
-            names = [c for c, u in zip(ts.names, ts.units) if u == unit]
-            if not names:
-                raise ValueError(f"no channels with unit {unit!r}")
-            return names
-        if spec.startswith("kind:"):            # kind:headstage | kind:aux | kind:other
-            names = ts.channels_of(spec[5:])
-            if not names:
-                raise ValueError(f"no {spec[5:]} channels")
-            return names
-        names = [c.strip() for c in spec.split(",") if c.strip()]
-        for c in names:
-            if c not in ts.names:
-                raise KeyError(f"unknown channel {c!r}")
-        return names
+        return self.ts.select(spec)
 
     def multi_json(self, name: str, spec: str, raw_params: dict, t0: float | None, t1: float | None,
                    points: int, order: str = "recorded") -> dict:
@@ -1189,6 +1191,9 @@ class _Handler(BaseHTTPRequestHandler):
             elif path == "/api/sections":
                 self._require_data()
                 self._json(self.server.sections_json())
+            elif path == "/api/clips":
+                self._require_data()
+                self._json(self.server.clips_json())
             elif path == "/api/units":
                 self._require_data()
                 ok, msg = _srt.available()
@@ -1360,6 +1365,9 @@ class _Handler(BaseHTTPRequestHandler):
             elif path == "/api/sections":
                 self._require_data()
                 self._json(self.server.update_sections(body))
+            elif path in ("/api/clips", "/api/clips/around", "/api/clips/preview", "/api/clips/export"):
+                self._require_data()
+                self._json(self.server.clips_post(path.rpartition("/")[2] if path != "/api/clips" else "save", body))
             elif path == "/api/swr/batch":
                 self._json({"job": self.server.run_swr_batch(body)})
             elif path == "/api/sort":

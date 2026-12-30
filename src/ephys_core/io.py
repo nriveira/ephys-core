@@ -122,6 +122,27 @@ class TimeSeries:
     def aux_channels(self) -> list[str]:
         return self.channels_of("aux")
 
+    def select(self, spec: str | list[str] | None) -> list[str]:
+        """Channel names for ``all`` | ``kind:headstage|aux|other`` | ``unit:uV`` | ``a,b,c`` (or a list of names)."""
+        spec = ",".join(spec) if isinstance(spec, (list, tuple)) else (spec or "all").strip()
+        if spec in ("all", "*"):
+            return list(self.names)
+        if spec.startswith("unit:"):
+            names = [c for c, u in zip(self.names, self.units) if u == spec[5:]]
+            if not names:
+                raise ValueError(f"no channels with unit {spec[5:]!r}")
+            return names
+        if spec.startswith("kind:"):
+            names = self.channels_of(spec[5:])
+            if not names:
+                raise ValueError(f"no {spec[5:]} channels")
+            return names
+        names = list(dict.fromkeys(c.strip() for c in spec.split(",") if c.strip()))
+        for c in names:
+            if c not in self.names:
+                raise KeyError(f"unknown channel {c!r}")
+        return names
+
     def index_of(self, t_s: float | np.ndarray) -> np.ndarray:
         """Sample index of a time (s) on this stream's clock: the first sample at or after it, clipped to the
         recording. Works on irregular time axes (dropped samples) because it searches ``t``."""

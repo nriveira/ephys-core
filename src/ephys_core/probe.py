@@ -103,6 +103,12 @@ class Probe:
 # built-ins
 # ---------------------------------------------------------------------------
 
+def depth_order(names: list[str], layout: dict | None) -> list[str]:
+    """Shallow to deep (top of the screen = top of the probe), by shank then height; unmapped last."""
+    pos = {c["name"]: (c["shank"], -c["y_um"], c["x_um"]) for c in (layout or {}).get("contacts", [])}
+    return sorted((n for n in names if n in pos), key=lambda n: pos[n]) + [n for n in names if n not in pos]
+
+
 def builtin(name: str) -> Probe:
     key = name.lower().replace("_", "-")
     if key in ("a1x32-poly2", "poly2", "a1x32"):

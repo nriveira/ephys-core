@@ -11,6 +11,7 @@ analyses build on top of them:
 """
 from __future__ import annotations
 
+import math
 from typing import Callable
 
 import numpy as np
@@ -19,7 +20,7 @@ from .analysis import bandpass, remove_line
 from .io import TimeSeries
 
 __all__ = ["bandpass", "lowpass", "notch_harmonics", "ripple_band", "smooth", "robust_z", "fill_gap",
-           "decimate_session"]
+           "decimate_session", "decimate_minmax"]
 
 
 def lowpass(x: np.ndarray, fs: float, high: float, order: int = 8, axis: int = -1) -> np.ndarray:
@@ -123,3 +124,20 @@ def decimate_session(ts: TimeSeries, names: list[str] | None = None, target_hz: 
     X = np.concatenate(out, 0).T.astype(np.float32)
     t = ts.t[::q][:X.shape[1]]
     return t, X, fs
+
+
+def decimate_minmax(x: np.ndarray, y: np.ndarray, max_points: int) -> tuple[np.ndarray, np.ndarray]:
+    """Keep the min and max of each bucket so spikes survive downsampling. NaN gaps are preserved."""
+    n = x.size
+    if n <= max_points or max_points < 4:
+        return x, y
+    stride = int(math.ceil(n / (max_points // 2)))
+    n_buckets = int(math.ceil(n / stride))
+    pad = stride * n_buckets - n                       # always < stride, so no bucket is empty
+    ypad = np.concatenate([y, np.full(pad, np.nan)]).reshape(n_buckets, stride)
+    nan = np.isnan(ypad)
+    lo = np.argmin(np.where(nan, np.inf, ypad), axis=1) + np.arange(n_buckets) * stride
+    hi = np.argmax(np.where(nan, -np.inf, ypad), axis=1) + np.arange(n_buckets) * stride
+    idx = np.unique(np.concatenate([lo, hi]))
+    idx = idx[idx < n]
+    return x[idx], y[idx]

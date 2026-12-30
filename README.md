@@ -67,6 +67,7 @@ Use `paths.is_available()` to skip work that needs it.
 | `swr` | `swr_nss` (standard offline ripple detector) and `swr_laminar` |
 | `detect` | detector registry, theta, immobility, online-detection pulses, `compare` |
 | `dentate`, `stim`, `phase`, `features`, `triggered`, `sections` | dentate spikes, stimulus artefacts, theta phase, per-event features, triggered averages, recording sections |
+| `clips` | chosen periods cut out for a paper figure: raw samples plus any analysis, TTLs, detections, spikes or another stream, written as npz / mat / csv and an editable svg / pdf |
 | `spikes`, `sorting` | threshold spike detection; MountainSort5 sorting (needs the `sorting` extra) |
 | `tracking` | animal position from behaviour video: `Track` (per-frame x, y, quality, synced times; speed, heading, CSV), `CentroidTracker` (background subtraction, largest blob in an arena ROI), `load_dlc_csv`; any tracker returning a `Track` plugs in |
 | `report` | `Report`: a self-contained `index.html` that steps through a run's figures, tables and parameters |
@@ -86,6 +87,32 @@ rep.write()      # output/where_am_i/U1_20261031/index.html
 
 Arrow keys step through figures; `f` shows one at a time. `Report(..., embed=True)` puts the images
 inside the page so it is one file to send.
+
+## Clips for paper figures
+
+In the viewer's Explore tab, hold shift and drag across the plot (or use *Clip this window*, or *Clips around
+events…* with a detection or a CSV of labels), choose what goes with the raw data, preview, and export.
+The same from Python:
+
+```python
+from ephys_core import clips, load, paths
+
+ts = load(paths.data("U1/<session>/Record Node 110"))
+ripples = clips.read_events("labels.csv", label="yes")
+recipe = {
+    "clips": clips.around(ripples[:4], pre_ms=100, post_ms=100, name="ripple"),
+    "channels": "kind:headstage", "order": "depth",
+    "layers": [{"analysis": "filtered", "channels": "A_CH8", "params": {"low_hz": 150, "high_hz": 250}},
+               {"analysis": "csd_map"}],
+    "marks": {"confirmed SWR": ripples},
+    "figure": {"width_mm": 180, "scale_bars": True},
+}
+clips.export(ts, recipe, "fig2", out_dir="output", formats=("npz", "mat", "svg"))
+```
+
+Raw samples are exported as recorded (full rate, unfiltered, in µV) unless `resample_hz` is set. Text stays text
+in the svg and pdf. `clips.json` beside the files holds the recipe and where the data came from, and
+`clips.export(ts, json.load(open("clips.json")), "fig2")` makes the export again.
 
 ## Viewer
 

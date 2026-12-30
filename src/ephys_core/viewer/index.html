@@ -79,7 +79,7 @@
   .det button { padding:0 5px; height:18px; line-height:16px; font-size:11px; }
   .sub { margin-top:6px; padding-top:6px; border-top:1px dashed var(--line); }
   .sub summary { cursor:pointer; color:var(--muted); font-size:12px; }
-  #jobs { font-size:11px; color:var(--accent); min-height:0; white-space:pre-line; }
+  #jobs { font-size:11px; color:var(--accent); min-height:0; white-space:pre-line; overflow-wrap:anywhere; }
   progress { width:100%; height:6px; }
   #tabs { display:flex; border:1px solid var(--line); border-radius:3px; overflow:hidden; margin-right:8px; }
   #tabs button { border:0; border-radius:0; padding:2px 10px; color:var(--muted); background:transparent; }
@@ -185,6 +185,17 @@
   #chanBad span.chip { display:inline-block; border:1px solid var(--line); border-radius:3px; padding:0 4px; margin:1px; font-size:11px; }
   #chanBad span.chip button { border:0; background:none; padding:0 2px; color:var(--muted); }
   .empty { color:var(--muted); font-size:12px; }
+  #clipList { max-height:180px; overflow-y:auto; }
+  .clipRow { display:flex; align-items:center; gap:4px; margin:2px 0; font-variant-numeric:tabular-nums; }
+  .clipRow input[type=text] { flex:1; min-width:0; padding:1px 4px; font-size:12px; }
+  .clipRow .n { color:var(--muted); font-size:11px; white-space:nowrap; }
+  .clipRow .lab { flex:1; min-width:0; overflow-wrap:anywhere; line-height:1.25; font-size:12px; }
+  .clipRow button { padding:0 5px; height:18px; line-height:16px; font-size:11px; flex:none; }
+  .clipRow select { width:auto; font-size:11px; padding:0 2px; }
+  .btnrow { display:flex; gap:6px; margin-top:4px; flex-wrap:wrap; }
+  #clipShow { position:fixed; inset:0; z-index:50; background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; }
+  #clipShowBox { max-width:94vw; max-height:92vh; background:#fff; border-radius:6px; overflow:auto; padding:10px; }
+  #clipShowBox img { display:block; max-width:100%; }
 </style>
 </head>
 <body>
@@ -193,6 +204,7 @@
   <button id="chainBtn" title="show the recording's signal chain (from settings.xml)" hidden>Chain</button>
   <span id="theme" title="colour theme"><button data-theme="light">Light</button><button data-theme="auto">Auto</button><button data-theme="dark">Dark</button></span></header>
 <div id="chain" hidden><div id="chainRow"></div><div id="chainDetail" class="hint"></div></div>
+<div id="clipShow" hidden title="click to close"><div id="clipShowBox"><img id="clipShowImg" alt="preview of the figure"></div></div>
 <div id="main">
   <aside>
     <section id="sessionSec">
@@ -234,6 +246,43 @@
         <button id="full" title="show the whole recording">Full</button>
         <label class="row" style="margin:0"><input id="locky" type="checkbox"> lock y</label>
       </div>
+    </section>
+    <section id="clipSec">
+      <h3>Clips <span class="spacer"></span><button id="clipAll" title="tick every clip, or none">all / none</button></h3>
+      <div class="hint">periods to export for a figure: hold shift and drag across the plot, or</div>
+      <div class="btnrow"><button id="clipView">Clip this window</button></div>
+      <div id="clipList" class="empty" style="margin-top:4px">no clips yet</div>
+      <details class="sub"><summary>Clips around events…</summary>
+        <label class="row"><span>events</span><select id="clipFrom"></select></label>
+        <label class="row" id="clipCsvRow" title="for example the label export of a review page: rows labelled yes are used when the file has a label column"><span>file</span><input id="clipCsv" type="file" accept=".csv"></label>
+        <label class="row"><span>ms before / after</span><input id="clipPre" type="number" value="100" min="0" step="10"><input id="clipPost" type="number" value="100" min="0" step="10"></label>
+        <label class="row" title="goes into the clip names and the figure legend"><span>call them</span><input id="clipEvName" type="text" placeholder="(name of the set or file)"></label>
+        <div class="btnrow"><button id="clipAround">Add clips</button></div>
+      </details>
+      <details class="sub" id="clipWhat"><summary>What to export…</summary>
+        <label class="row" title="all, kind:headstage, unit:uV, or channel names separated by commas"><span>raw channels</span><input id="clipChannels" type="text"></label>
+        <div class="btnrow"><button id="clipChanView" title="use the channel choice at the top of this panel">As shown</button></div>
+        <label class="row"><input id="clipDepth" type="checkbox"> shallow to deep</label>
+        <label class="row" title="applies to a group of channels; a channel you name is always exported"><input id="clipSkipBad" type="checkbox"> leave out bad channels</label>
+        <label class="row" title="0 = every sample as recorded. Otherwise an anti-alias low-pass runs first"><span>sample rate Hz</span><input id="clipRate" type="number" value="0" min="0" step="250"></label>
+        <div id="clipLayers"></div>
+        <div class="btnrow"><button id="clipLayerAdd" title="adds the analysis chosen above with its present parameters and channel">+ Add the current analysis</button></div>
+        <label class="row" id="clipStreamRow" title="another stream of this recording, such as the IMU, on the same clock"><span>other stream</span><select id="clipStream"></select><button id="clipStreamAdd">+</button></label>
+        <label class="row"><input id="clipEvents" type="checkbox" checked> events and detections ticked below</label>
+        <label class="row"><span>spikes</span><select id="clipSpikes"><option value="">none</option><option value="spikes">detected spikes</option><option value="units">sorted units</option></select></label>
+      </details>
+      <details class="sub"><summary>Figure…</summary>
+        <label class="row" title="85 mm is one journal column, 180 mm a full page"><span>width mm</span><input id="clipWidth" type="number" min="30" max="600" step="5"></label>
+        <label class="row" title="0 = fitted to the content"><span>height mm</span><input id="clipHeight" type="number" min="0" max="900" step="5"></label>
+        <label class="row"><span>font pt</span><input id="clipFont" type="number" min="3" max="24" step="0.5"></label>
+        <label class="row"><span>line pt</span><input id="clipLine" type="number" min="0.1" max="4" step="0.1"></label>
+        <label class="row"><span>trace gain</span><input id="clipGain" type="number" min="0.05" max="50" step="0.25"></label>
+        <label class="row"><input id="clipBars" type="checkbox"> scale bars instead of axes</label>
+      </details>
+      <label class="row"><span>export name</span><input id="clipName" type="text" value="clips"></label>
+      <div id="clipFormats" style="display:flex; flex-wrap:wrap; gap:2px 10px"></div>
+      <div class="btnrow"><button id="clipPreview">Preview figure</button><button id="clipExport">Export</button></div>
+      <div id="clipOut" class="hint" style="overflow-wrap:anywhere"></div>
     </section>
     <section>
       <h3>Events</h3>
@@ -554,7 +603,7 @@ let COLORS = [], EVENT_COLORS = [], TH = {};
 function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 function readTheme() {
   COLORS = cssVar('--series').split(/\s+/); EVENT_COLORS = cssVar('--events').split(/\s+/);
-  TH = {bg: cssVar('--plot-bg'), grid: cssVar('--grid'), gridFaint: cssVar('--grid-faint'), axis: cssVar('--axis'), tick: cssVar('--tick'), label: cssVar('--label'), muted: cssVar('--muted'), csdInk: cssVar('--csd-ink') || cssVar('--text')};
+  TH = {bg: cssVar('--plot-bg'), grid: cssVar('--grid'), gridFaint: cssVar('--grid-faint'), axis: cssVar('--axis'), tick: cssVar('--tick'), label: cssVar('--label'), muted: cssVar('--muted'), accent: cssVar('--accent'), csdInk: cssVar('--csd-ink') || cssVar('--text')};
 }
 const mql = window.matchMedia('(prefers-color-scheme: dark)');
 function applyTheme(choice) {
@@ -595,6 +644,7 @@ const S = {
   th: {data: null, ep: null, epoch: 0, sel: null, inflight: 0, busy: false, pending: false, act: null, actBusy: 0, cyc: null, cycBusy: 0, coh: null, cohBusy: 0},
   trig: {data: null, timer: null, inflight: 0, sd: true, trials: true, geo: {}},
   chainShown: true,
+  clips: {recipe: null, recording: null, timer: null, drag: null, info: {}},
 };
 
 applyTheme(themeChoice);
@@ -707,7 +757,7 @@ function setData(d) {
   if (!valid.has(S.channel)) S.channel = d.channels[0];
   sel.value = S.channel;
   $('gainRow').hidden = !isMulti();
-  renderChain(); loadSections();
+  renderChain(); loadSections(); loadClips();
   renderRecordedEvents(d);
   loadDetections();
   pollLive(true);
@@ -1261,7 +1311,7 @@ async function loadDetections() {
   if (r.sorter) $('sortAvail').textContent = r.sorter.available ? '' : r.sorter.message;
   if (S.tab === 'theta') enterTheta();          // the Theta tab's event sets come from here
   if (URLQ.has('det')) { for (const n of URLQ.get('det').split(',')) if (r.results[n]) S.dets.shown.add(n); URLQ.delete('det'); }
-  renderDetections(); fillDetectForm(); fillSwrForm(); await fetchEvents();
+  renderDetections(); fillClipSources(); fillDetectForm(); fillSwrForm(); await fetchEvents();
   renderSwrRuns();
   loadLayers(); loadChannels();
   if (S.tab === 'events') { fillEvDets(); fetchEvent(); }
@@ -1366,6 +1416,8 @@ async function pollJobs() {
   const jobText = [...running.map(j => `⏳ ${j.kind}: ${Math.round(j.progress * 100)}% ${j.message}`),
                            ...recent.map(j => (j.status === 'done' ? '✓ ' : '✗ ') + `${j.kind}: ${j.status === 'done' ? JSON.stringify(j.result || {}) : j.message}`)].join('\n');
   document.querySelectorAll('.jobs').forEach(el => el.textContent = jobText);
+  const exp = r.jobs.filter(j => j.kind === 'clip export').sort((a, b) => a.started - b.started).pop();
+  if (exp) $('clipOut').textContent = exp.status === 'done' ? `${exp.result.files} files in ${exp.result.folder}` : exp.status === 'error' ? 'export failed: ' + exp.message : `exporting… ${exp.message}`;
   const finished = r.jobs.filter(j => j.status !== 'running');      // only finished jobs count as seen, or a job polled while running never triggers the reload
   const justFinished = finished.some(j => !S.seenJobs || !S.seenJobs.has(j.id));
   S.seenJobs = new Set(finished.map(j => j.id));
@@ -1378,6 +1430,7 @@ async function fetchSpikes() {
   try { const r = await getJSON(`/api/spikes?t0=${S.view.t0}&t1=${S.view.t1}&max=4000`); S.spikes.data = r.channels; draw(); } catch (e) {}
 }
 function drawDetections(ctx, sx, xr, M, pw, ph) {
+  drawClips(ctx, sx, xr, M, pw, ph);
   Object.keys(S.dets.data).forEach((name, i) => {
     if (!S.dets.shown.has(name)) return;
     const d = S.dets.data[name], col = detColor(i);
@@ -3233,13 +3286,15 @@ function setLength(len) {
     const f = Math.exp((ev.deltaY) * 0.0015), xc = xAt(ev.offsetX);   // otherwise zoom about the cursor
     applyRange(xc - (xc - r.t0) * f, xc + (r.t1 - xc) * f);
   }, {passive: false});
-  c.addEventListener('mousedown', ev => { if (!S.scales) return; drag = {x: ev.offsetX, r: {...S.scales.xr}, moved: false}; });
+  c.addEventListener('mousedown', ev => { if (!S.scales) return; if (ev.shiftKey && !isFreq() && S.clips.recipe) { const t = xAt(ev.offsetX); S.clips.drag = {a: t, b: t}; ev.preventDefault(); return; } drag = {x: ev.offsetX, r: {...S.scales.xr}, moved: false}; });
+  window.addEventListener('mouseup', () => { const d = S.clips.drag; if (!d) return; S.clips.drag = null; const w = Math.abs(d.b - d.a); if (S.scales && w > 4 / S.scales.pw * (S.scales.xr.t1 - S.scales.xr.t0)) addClip(Math.min(d.a, d.b), Math.max(d.a, d.b)); else draw(); });
   window.addEventListener('mouseup', () => { if (drag && drag.moved && !isFreq()) scheduleRefresh(0); drag = null; });
   c.addEventListener('dblclick', () => { if (isFreq()) { S.fview = null; draw(); } else setView(S.full, true); });
   c.addEventListener('mouseleave', () => { tip.style.display = 'none'; highlightContact(null); });
   c.addEventListener('mousemove', ev => {
     if (!S.scales) return;
     const s = S.scales;
+    if (S.clips.drag) { S.clips.drag.b = xAt(ev.offsetX); draw(); setStatus(`clip ${fmt(Math.abs(S.clips.drag.b - S.clips.drag.a) * 1e3, 1)} ms`); return; }
     if (drag) {
       const dx = (ev.offsetX - drag.x) / s.pw * (drag.r.t1 - drag.r.t0);
       if (Math.abs(ev.offsetX - drag.x) > 2) drag.moved = true;
@@ -3276,6 +3331,135 @@ function setLength(len) {
   });
   window.addEventListener('resize', () => { draw(); scheduleRefresh(200); });
 })();
+
+// ---------------------------------------------------------------- clips: periods exported as data and figure
+const CLIP_FORMATS = [['npz', 'npz (Python)'], ['mat', 'mat (MATLAB)'], ['csv', 'csv'], ['svg', 'svg'], ['pdf', 'pdf'], ['png', 'png']];
+async function loadClips() {
+  clearTimeout(S.clips.timer); S.clips.recipe = null;
+  let r; try { r = await getJSON('/api/clips'); } catch (e) { setStatus('clips: ' + e.message, true); return; }
+  S.clips.recipe = r.recipe; S.clips.recording = r.recording; S.clips.info = r;
+  const c = r.recipe, f = c.figure;
+  $('clipChannels').value = Array.isArray(c.channels) ? c.channels.join(',') : c.channels;
+  $('clipDepth').checked = c.order === 'depth'; $('clipSkipBad').checked = c.skip_bad; $('clipRate').value = c.resample_hz; $('clipSpikes').value = c.spikes;
+  $('clipWidth').value = f.width_mm; $('clipHeight').value = f.height_mm; $('clipFont').value = f.font_pt; $('clipLine').value = f.line_pt; $('clipGain').value = f.gain; $('clipBars').checked = f.scale_bars;
+  $('clipStreamRow').hidden = !r.streams.length;
+  $('clipStream').replaceChildren(...r.streams.map(s => new Option(s, s)));
+  $('clipPreview').disabled = !r.can_draw; $('clipPreview').title = r.can_draw ? '' : 'figures need matplotlib';
+  for (const cb of $('clipFormats').querySelectorAll('input')) { cb.disabled = !r.can_draw && ['svg', 'pdf', 'png'].includes(cb.value); if (cb.disabled) cb.checked = false; }
+  renderClips(); draw();
+}
+function clipRecipe() {
+  const num = (id, d) => { const v = Number($(id).value); return $(id).value !== '' && isFinite(v) ? v : d; }, on = $('clipEvents').checked;
+  const has = (set, all) => [...set].filter(n => n in all);          // ticks can outlive the recording they were set in
+  return Object.assign(S.clips.recipe, {
+    channels: $('clipChannels').value.trim() || 'kind:headstage', order: $('clipDepth').checked ? 'depth' : 'recorded', skip_bad: $('clipSkipBad').checked,
+    resample_hz: num('clipRate', 0), spikes: $('clipSpikes').value,
+    events: on ? has(S.events.shown, S.meta.data.events) : [], detections: on ? has(S.dets.shown, S.dets.info) : [],
+    figure: {width_mm: num('clipWidth', 180), height_mm: num('clipHeight', 0), font_pt: num('clipFont', 7), line_pt: num('clipLine', 0.5), gain: num('clipGain', 1), scale_bars: $('clipBars').checked}});
+}
+function clipBody(extra) { return {recording: S.clips.recording, recipe: clipRecipe(), ...extra}; }
+function saveClips() {
+  clearTimeout(S.clips.timer);
+  S.clips.timer = setTimeout(async () => { if (!S.clips.recipe) return; try { await postJSON('/api/clips', clipBody()); } catch (e) { setStatus('clips not saved: ' + e.message, true); } }, 400);
+}
+function clipsChanged() { renderClips(); draw(); saveClips(); }
+function addClip(t0, t1) {
+  if (!S.clips.recipe) return;
+  const list = S.clips.recipe.clips; let n = list.length + 1;
+  while (list.some(c => c.name === 'clip ' + n)) n++;
+  list.push({name: 'clip ' + n, t0, t1, zero: t0, on: true});
+  setStatus(`clip ${n}: ${fmt(t0, 3)}–${fmt(t1, 3)} s`); clipsChanged();
+}
+function clipLen(c) { const w = c.t1 - c.t0; return w < 2 ? fmt(w * 1e3, 0) + ' ms' : fmt(w, 1) + ' s'; }
+function renderClips() {
+  const r = S.clips.recipe; if (!r) return;
+  const box = $('clipList'); box.className = r.clips.length ? '' : 'empty'; box.textContent = r.clips.length ? '' : 'no clips yet';
+  const mk = (text, title, fn) => { const b = document.createElement('button'); b.textContent = text; b.title = title; b.onclick = fn; return b; };
+  for (const c of r.clips) {
+    const row = document.createElement('div'); row.className = 'clipRow';
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = c.on; cb.title = 'export this clip'; cb.onchange = () => { c.on = cb.checked; draw(); saveClips(); };
+    const nm = document.createElement('input'); nm.type = 'text'; nm.value = c.name; nm.title = 'name: the figure title and file name'; nm.onchange = () => { c.name = nm.value.trim() || c.name; nm.value = c.name; saveClips(); };
+    const n = document.createElement('span'); n.className = 'n'; n.textContent = clipLen(c); n.title = `${fmt(c.t0, 4)}–${fmt(c.t1, 4)} s, time 0 at ${fmt(c.zero, 4)} s`;
+    row.append(cb, nm, n, mk('›', 'show it', () => { const p = (c.t1 - c.t0) * 0.1; setView({t0: c.t0 - p, t1: c.t1 + p}, true); }),
+      mk('✕', 'remove this clip', () => { r.clips.splice(r.clips.indexOf(c), 1); clipsChanged(); }));
+    box.appendChild(row);
+  }
+  const lay = $('clipLayers'); lay.innerHTML = '';
+  r.layers.forEach((l, i) => {
+    const a = S.meta.analyses.find(x => x.name === l.analysis) || {label: l.analysis}, row = document.createElement('div'); row.className = 'clipRow';
+    const lab = document.createElement('span'); lab.className = 'lab'; lab.title = JSON.stringify(l.params);
+    const p = l.params || {}, band = p.low_hz != null ? ` ${p.low_hz}–${p.high_hz} Hz` : '';
+    lab.textContent = `${a.label}${band}` + (a.multichannel ? '' : ` · ${l.channels || 'raw channels'}`);
+    const pl = document.createElement('select'); pl.append(new Option('own panel', 'panel'), new Option('on the raw trace', 'overlay')); pl.value = l.place || 'panel'; pl.disabled = !!a.multichannel;
+    pl.title = 'on the raw trace works for line traces of an exported channel, at the same scale'; pl.onchange = () => { l.place = pl.value; saveClips(); };
+    row.append(lab, pl, mk('✕', 'remove', () => { r.layers.splice(i, 1); clipsChanged(); })); lay.appendChild(row);
+  });
+  r.streams.forEach((s, i) => {
+    const row = document.createElement('div'); row.className = 'clipRow'; const lab = document.createElement('span'); lab.className = 'lab'; lab.textContent = s.stream;
+    const ch = document.createElement('input'); ch.type = 'text'; ch.value = s.channels || 'all'; ch.title = 'all, or channel names separated by commas'; ch.onchange = () => { s.channels = ch.value.trim() || 'all'; saveClips(); };
+    row.append(lab, ch, mk('✕', 'remove', () => { r.streams.splice(i, 1); clipsChanged(); })); lay.appendChild(row);
+  });
+}
+function fillClipSources() {
+  const sel = $('clipFrom'), prev = sel.value;
+  sel.replaceChildren(...Object.entries(S.dets.info).map(([n, d]) => new Option(`${d.label} (${d.n_events})`, n)), new Option('a CSV of events or labels…', ''));
+  if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+  $('clipCsvRow').hidden = sel.value !== '';
+}
+async function clipsAround() {
+  if (!S.clips.recipe) return;
+  const body = {recording: S.clips.recording, pre_ms: Number($('clipPre').value), post_ms: Number($('clipPost').value)}, det = $('clipFrom').value;
+  if (det) { body.det = det; }
+  else { const f = $('clipCsv').files[0]; if (!f) { setStatus('choose a CSV file first', true); return; } body.csv = await f.text(); body.name = f.name.replace(/\.csv$/i, ''); }
+  if ($('clipEvName').value.trim()) body.name = $('clipEvName').value.trim();
+  try {
+    const r = await postJSON('/api/clips/around', body), have = S.clips.recipe.clips.some(c => c.on);
+    if (!r.clips.length) { setStatus('no events in there' + (r.outside ? ` (${r.outside} lie outside this recording)` : ''), true); return; }
+    r.clips.forEach((c, i) => { c.on = !have && i < 6; });             // a figure of every event is never what is wanted
+    S.clips.recipe.clips.push(...r.clips); Object.assign(S.clips.recipe.marks, r.marks);
+    if (det) { S.dets.shown.add(det); renderDetections(); }
+    clipsChanged();
+    setStatus(`${r.clips.length} clips added` + (r.clips.some(c => !c.on) ? `, ${have ? 'none' : 'the first 6'} ticked` : '') + (r.outside ? ` · ${r.outside} events lie outside this recording` : ''));
+  } catch (e) { setStatus(e.message, true); }
+}
+function drawClips(ctx, sx, xr, M, pw, ph) {
+  const r = S.clips.recipe; if (!r) return;
+  const d = S.clips.drag, all = r.clips.map(c => [c.t0, c.t1, c.on ? 0.10 : 0.04, c.name]).concat(d ? [[Math.min(d.a, d.b), Math.max(d.a, d.b), 0.2, '']] : []);
+  ctx.save(); ctx.font = '10px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+  for (const [a, b, alpha, name] of all) {
+    if (b < xr.t0 || a > xr.t1) continue;
+    const x0 = Math.max(M.l, sx(a)), w = Math.max(Math.min(M.l + pw, sx(b)) - x0, 1);
+    ctx.fillStyle = TH.accent; ctx.globalAlpha = alpha; ctx.fillRect(x0, M.t, w, ph);
+    ctx.globalAlpha = alpha > 0.05 ? 0.9 : 0.4; ctx.fillRect(x0, M.t + ph - 3, w, 3);
+    if (name && w > ctx.measureText(name).width + 6) ctx.fillText(name, x0 + 3, M.t + ph - 5);
+  }
+  ctx.restore();
+}
+$('clipFormats').append(...CLIP_FORMATS.map(([v, text]) => { const l = document.createElement('label'), cb = document.createElement('input'); cb.type = 'checkbox'; cb.value = v; cb.checked = v === 'npz' || v === 'svg'; l.append(cb, ' ' + text); return l; }));
+$('clipView').onclick = () => { if (S.meta && S.meta.data) addClip(S.view.t0, S.view.t1); };
+$('clipAll').onclick = () => { const r = S.clips.recipe; if (!r) return; const on = !r.clips.every(c => c.on); r.clips.forEach(c => { c.on = on; }); clipsChanged(); };
+$('clipFrom').onchange = () => { $('clipCsvRow').hidden = $('clipFrom').value !== ''; };
+$('clipAround').onclick = clipsAround;
+$('clipChanView').onclick = () => { $('clipChannels').value = S.channel; $('clipDepth').checked = $('depthOrder').checked; saveClips(); };
+$('clipLayerAdd').onclick = () => {
+  if (!S.clips.recipe) return;
+  if (S.analysis === 'raw') { setStatus('the raw signal is always exported; choose another analysis above to add it', true); return; }
+  S.clips.recipe.layers.push({analysis: S.analysis, params: {...S.params}, channels: isMultiChannelAnalysis() ? '' : S.channel, place: 'panel'}); clipsChanged();
+};
+$('clipStreamAdd').onclick = () => { if (S.clips.recipe && $('clipStream').value) { S.clips.recipe.streams.push({stream: $('clipStream').value, channels: 'all'}); clipsChanged(); } };
+for (const id of ['clipChannels', 'clipDepth', 'clipSkipBad', 'clipRate', 'clipSpikes', 'clipEvents', 'clipWidth', 'clipHeight', 'clipFont', 'clipLine', 'clipGain', 'clipBars']) $(id).addEventListener('change', () => { if (S.clips.recipe) saveClips(); });
+$('clipPreview').onclick = async () => {
+  if (!S.clips.recipe) return; setStatus('drawing the figure…');
+  try { const r = await postJSON('/api/clips/preview', clipBody()); $('clipShowImg').src = 'data:image/png;base64,' + r.png; $('clipShow').hidden = false; setStatus(`figure of ${r.clips} clip${r.clips > 1 ? 's' : ''}`); }
+  catch (e) { setStatus(e.message, true); }
+};
+$('clipExport').onclick = async () => {
+  if (!S.clips.recipe) return; const formats = [...$('clipFormats').querySelectorAll('input:checked')].map(c => c.value);
+  if (!formats.length) { setStatus('tick at least one format', true); return; }
+  try { await postJSON('/api/clips/export', clipBody({name: $('clipName').value.trim() || 'clips', formats})); pollJobs(); } catch (e) { setStatus(e.message, true); }
+};
+$('clipShow').onclick = () => { $('clipShow').hidden = true; };
+window.addEventListener('keydown', ev => { if (ev.key === 'Escape') $('clipShow').hidden = true; });
 
 $('channel').onchange = e => { S.channel = e.target.value; S.mlock = null; S.ylock = null; $('gainRow').hidden = !isMulti(); scheduleRefresh(0); };
 $('gain').oninput = e => { S.gain = Number(e.target.value); $('gainLabel').textContent = '×' + fmt(Math.pow(2, S.gain), 2); draw(); };
