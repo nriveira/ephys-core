@@ -738,25 +738,28 @@ def _draw(clips: list[Clip], st: dict, Figure, labels: dict[str, str] | None = N
 
 def _curves(axs, pick, step, rel, clips, line) -> None:
     """NSS and Hilbert envelope over their band-passed trace, both from its zero line up, with thresholds and crossings.
-    The envelope shares the trace's scale. The NSS has one SD scale for the row, set so its highest point is as tall as
-    the tallest trace; the threshold lines, named at the right, are its scale."""
+    The envelope shares the trace's scale. The NSS has one SD scale for the row, set so its highest point is 0.8 of
+    the tallest trace, clear of the envelope; the threshold lines, named at the right, are its scale."""
     first = pick[0][0]["detect"]
     curves = lambda la: list(zip(CURVES, [tr for tr in la["traces"] if tr.kind == "curve"]))
     peak = {key: max(float(np.max(tr.y)) for p in pick for la in p for name, tr in curves(la) if name == key) for key in CURVES}
     gap, gain = step
     tall = peak["envelope"] * gain
-    k = {"envelope": gain, "nss": (tall if len(pick[0]) == 1 else min(tall, 0.6 * gap)) / max(first["high_sd"] * 1.1, peak["nss"])}
+    k = {"envelope": gain, "nss": 0.8 * (tall if len(pick[0]) == 1 else min(tall, 0.6 * gap)) / max(first["high_sd"] * 1.1, peak["nss"])}
+    ms = min(3.4, max(2.0, 9.0 / len(clips)))      # narrow columns: crossings a few ms apart stay apart
     for ax, c, p in zip(axs, clips, pick):
+        for ln in ax.lines[:len(p)]:
+            ln.set_alpha(0.45)                     # the trace steps back behind what is drawn over it
         for i, la in enumerate(p):
             base, d = -i * gap, la["detect"]
             for y in (d["low_sd"] * k["nss"], d["high_sd"] * k["nss"]):
                 ax.axhline(base + y, color=CURVE_COLOUR["nss"], lw=0.6, ls=(0, (4, 2)), zorder=2.5)
             ax.axhline(base + d["envelope_level"] * k["envelope"], color=CURVE_COLOUR["envelope"], lw=0.6, ls=(0, (1, 1.5)), zorder=2.5)
             for key, tr in curves(la):
-                ax.plot(rel(c, tr.x), base + tr.y * k[key], color=CURVE_COLOUR[key], lw=max(1.8 * line, 0.8), zorder=3, solid_joinstyle="round")
+                ax.plot(rel(c, tr.x), base + tr.y * k[key], color=CURVE_COLOUR[key], lw=max(1.6 * line, 0.8), zorder=3.5 if key == "nss" else 3, solid_joinstyle="round")
             for key, level, x in d["marks"]:
-                ax.plot(rel(c, x), np.full(len(x), base + level * k[key]), ls="", marker=CURVE_MARK[key], ms=3.4, mfc=CURVE_COLOUR[key], mec="white",
-                        mew=0.4, zorder=4)
+                ax.plot(rel(c, x), np.full(len(x), base + level * k[key]), ls="", marker=CURVE_MARK[key], ms=ms, mfc=CURVE_COLOUR[key], mec="white",
+                        mew=0.3, zorder=4)
     ax, size = axs[-1], axs[-1].yaxis.label.get_size()
     lo, hi = ax.get_ylim()
     low, high = first["low_sd"], first["high_sd"]
