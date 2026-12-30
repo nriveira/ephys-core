@@ -608,7 +608,7 @@ def _draw(clips: list[Clip], st: dict, Figure, labels: dict[str, str] | None = N
             if ri == 0:
                 ax.set_title(c.name)
             elif ci == 0 and title:
-                ax.set_title(title, loc="left", color=MUTED, pad=2)
+                ax.set_title(title, loc="left", color=MUTED, pad=4)
         if r["kind"] == "image":
             _image_row(fig, axes[ri], clips, r, rel)
         elif r["kind"] in ("stream", "spectrum"):      # one scale across the clips
