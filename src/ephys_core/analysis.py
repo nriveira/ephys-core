@@ -132,6 +132,16 @@ def analysis(label: str, params: list[Param] | None = None, multichannel: bool =
     return wrap
 
 
+WINDOW_PAD_S = 1.0        # seconds of context computed either side of a window, so filter edges fall outside it
+WINDOW_PAD_FRAC = 0.1     # or this fraction of the window, whichever is larger
+
+
+def padded_bounds(ts: TimeSeries, t0: float, t1: float) -> tuple[int, int]:
+    """Sample range to run an analysis on when ``t0``-``t1`` is what will be shown or exported."""
+    pad = max(WINDOW_PAD_S, WINDOW_PAD_FRAC * (t1 - t0))
+    return int(np.searchsorted(ts.t, t0 - pad, "left")), int(np.searchsorted(ts.t, t1 + pad, "right"))
+
+
 def schemas() -> list[dict]:
     return [a.schema() for a in REGISTRY.values()]
 
