@@ -15,6 +15,7 @@ tune the thresholds in the viewer and inspect the marked epochs.
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -153,9 +154,28 @@ def delete_result(ts: TimeSeries, name: str) -> bool:
 def result_name(detector_name: str, tag: str | None = None) -> str:
     """Saved name of a run: the detector's name, or ``<detector>__<tag>`` so several runs of one
     detector (e.g. different bands) can be kept side by side. The tag is reduced to [A-Za-z0-9._-]."""
-    import re
     slug = re.sub(r"-{2,}", "-", re.sub(r"[^A-Za-z0-9._-]+", "-", (tag or "").strip())).strip("-.")
     return f"{detector_name}__{slug}" if slug else detector_name
+
+
+def make_result(ts: TimeSeries, name: str, events: list[dict], label: str = "", channel: str = "", params: dict | None = None,
+                category: str = "swr") -> dict:
+    """Wrap an event list from outside the registered detectors (a script, another package) in the shape of a saved
+    run, so it can be shown and compared like one; ``save_result`` keeps it. Events need ``start`` and ``end``.
+    Give ``score`` when there is one, and ``detected`` when the algorithm is causal: the time it would have
+    fired, which is what latencies are measured to."""
+    evs = []
+    for e in sorted(events, key=lambda e: float(e["start"])):
+        a, b = float(e["start"]), float(e["end"])
+        evs.append({**{k: v.item() if isinstance(v, np.generic) else v for k, v in e.items()}, "start": a, "end": b,
+                    "peak": float(e.get("peak", (a + b) / 2)), "duration": b - a, "score": float(e.get("score", 0.0))})
+    name = result_name(re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-."))
+    if name in DETECTORS or name.startswith(PULSE_PREFIX):
+        raise ValueError(f"{name!r} is taken by a built-in event set; choose another name")
+    return {"name": name, "detector": None, "category": category, "tag": None, "label": label or name, "channel": channel,
+            "params": dict(params or {}), "n_events": len(evs), "events": evs, "rejected": [], "stats": {}, "external": True,
+            "created": datetime.now(timezone.utc).isoformat(timespec="seconds"), "recording": ts.source, "fs": ts.fs,
+            "t0": float(ts.t[0]), "t1": float(ts.t[-1])}
 
 
 def detector_of(result: dict) -> Detector | None:

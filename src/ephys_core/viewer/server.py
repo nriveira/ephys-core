@@ -16,6 +16,9 @@ Pure standard library. Endpoints (all JSON unless noted):
     GET  /api/swr/scan          ?det=  one SWR run: whole-session scan trace, events + features, depth profile, thresholds
     GET  /api/swr/sessions      every SWR run saved under the root, per recording (read from the result files)
     POST /api/swr/batch         {"name","params","tag","channel","only","min_s","stream"} run an SWR detector on every recording
+    GET  /api/benchmark         ?runs=a,b&scope=this|all&tol_ms=0&rate=  the algorithms against the hand labels and each other
+                                (ephys_core.benchmark); scope=all pools every labelled recording under the root; .csv for a table
+    POST /api/labels            {"text": csv, "name": file} keep a review page's label export with the recording; {"remove": true}
     GET  /api/compare           ?a=swr&b=pulses_...&tol_ms=50&rejected=1&causal=0  match event set b against a: counts, per-event status,
                                 and the latency b - a (mean, SD, median, range); causal=1 only matches a b event that follows its a event
     GET  /api/triggered         ?det=&channel=&pre_ms=250&post_ms=250&align=start|end|peak&low=&high=&max_trials=100
@@ -86,6 +89,7 @@ from urllib.parse import parse_qs, urlparse
 import numpy as np
 
 from .. import analysis as _an
+from .. import benchmark as _bench
 from .. import channels as _chan
 from .. import csd as _csd
 from .. import detect as _det
@@ -288,6 +292,12 @@ class DataServer(ThreadingHTTPServer):
         if self.ts is not None:             # detections made during acquisition (Ripple Detector TTL), rebuilt from the recording
             self.detections = {k: v for k, v in self.detections.items() if not k.startswith(_det.ONLINE_PREFIX)}
             self.detections.update(_det.online_detections(self.ts))
+        self.labels = None
+        if self.ts is not None:
+            try:
+                self.labels = _bench.load_labels(self.ts)
+            except (OSError, ValueError) as e:              # a hand-edited file must not stop the recording from opening
+                print(f"hand labels not read: {e}")
         self.spikes = _spk.load(self.ts) if self.ts is not None else None
         self.sorting = _srt.load(self.ts) if self.ts is not None else None
         self.layers = _csd.load_layers(self.ts) if self.ts is not None else None
@@ -568,6 +578,82 @@ class DataServer(ThreadingHTTPServer):
         out["restricted"] = bool(self.sections)
         return out
 
+    # -- comparing the algorithms -------------------------------------------------
+    def set_labels(self, body: dict) -> dict:
+        if body.get("remove"):
+            _bench.labels_path(self.ts).unlink(missing_ok=True)
+            self.labels = None
+        else:
+            self.labels = _bench.save_labels(self.ts, body.get("text") or "", body.get("name") or "")
+        return {"labels": self.labels_json()}
+
+    def labels_json(self) -> dict | None:
+        lab = getattr(self, "labels", None)
+        return {"source": lab.source, **lab.counts()} if lab is not None else None
+
+    def benchmark(self, q: dict[str, str]) -> dict:
+        """The chosen event sets scored on this recording's hand labels, or pooled over every labelled recording."""
+        names = [n for n in (q.get("runs") or "").split(",") if n]
+        kw = {"tol_ms": max(0.0, float(q.get("tol_ms") or 0)), "rate": max(0.0, float(q.get("rate") or 0)) or None}
+        if not names:
+            raise ValueError("pick at least one algorithm")
+        if q.get("scope") == "all":
+            return {**_bench.pool(self._labelled_recordings(names), names, **kw), "scope": "all"}
+        missing = [n for n in names if n not in self.detections]
+        if missing:
+            raise KeyError(f"no saved run {', '.join(missing)} in this recording")
+        out = _bench.benchmark({n: self.detections[n] for n in names}, self.labels, float(self.ts.t[-1] - self.ts.t[0]),
+                               sections=self.sections, **kw)
+        return {**out, "scope": "this", "restricted": bool(self.sections)}
+
+    def _labelled_recordings(self, names: list[str]) -> list[dict]:
+        """Every stream folder under the root that holds hand labels, with its saved runs and time ranges. A
+        recording is opened only when recorded TTL pulses are asked for, and those are remembered."""
+        out = []
+        for s in self.list_sessions():
+            if s["kind"] != "openephys":
+                continue
+            rec = (self.root / s["path"]).parent
+            for f in sorted((rec / _det.RESULTS_DIRNAME).glob(f"**/labels/{_bench.LABELS_FILE}")):
+                folder = f.parent.parent
+                stream = None if folder.name == _det.RESULTS_DIRNAME else folder.name
+                res = {}
+                for n in names:
+                    if n.startswith(_det.PULSE_PREFIX):
+                        r = self._pulses_of(s, stream).get(n)
+                    else:
+                        try:
+                            r = json.loads((folder / "events" / f"{Path(n).name}.json").read_text())
+                        except (OSError, ValueError):
+                            r = None
+                    if r is not None:
+                        res[n] = r
+                try:
+                    lab, sec = _bench.folder_labels(folder), json.loads((folder / "sections" / "sections.json").read_text()).get("include")
+                except FileNotFoundError:
+                    lab, sec = _bench.folder_labels(folder), None
+                except ValueError as e:
+                    print(f"{folder}: hand labels or time ranges not read: {e}")
+                    continue
+                span = [(r["t0"], r["t1"]) for r in res.values() if r.get("t1")]
+                t0, t1 = span[0] if span else (0.0, 0.0)
+                out.append({"key": s["label"] + (f" · {stream}" if stream else ""), "results": res, "labels": lab, "t0": float(t0), "t1": float(t1),
+                            "sections": sec})
+        return out
+
+    def _pulses_of(self, session: dict, stream: str | None) -> dict[str, dict]:
+        if self.session and self.session.get("path") == session["path"] and self.ts is not None and self.ts.results_subdir == (stream or ""):
+            return {k: v for k, v in self.detections.items() if _det.is_online(v)}
+        rec = (self.root / session["path"]).parent
+        merge = rec / _det.RESULTS_DIRNAME / (stream or "") / "pulses" / "pulses.json"
+        key = (session["path"], stream, merge.stat().st_mtime if merge.exists() else 0)
+        cache = self.__dict__.setdefault("_pulse_cache", {})
+        if key not in cache:
+            want = next((x for x in session["streams"] if x == stream), None)
+            ts = load(self.root / session["path"], stream=want)
+            cache[key] = _det.online_detections(ts, _det.load_pulse_settings(ts)["merge_ms"])
+        return cache[key]
+
     # -- SWR tab ------------------------------------------------------------------
     def swr_scan(self, name: str) -> dict:
         """One SWR run for the SWR tab: its whole-session scan trace, events with the features that
@@ -667,7 +753,7 @@ class DataServer(ThreadingHTTPServer):
             results[k]["has_features"] = any("features" in e for e in r["events"]) or any("features" in e for e in r.get("rejected", []))
         sorter_ok, sorter_msg = _srt.available()
         return {"detectors": _det.schemas(), "results": results,
-                "pulses": getattr(self, "pulses", {"merge_ms": 0.0}),
+                "pulses": getattr(self, "pulses", {"merge_ms": 0.0}), "labels": self.labels_json(),
                 "spikes": _spk.summary(self.spikes) if self.spikes else None,
                 "sorting": {"n_units": len(self.sorting["unit_ids"]), "meta": {k: v for k, v in self.sorting["meta"].items() if k != "units"}}
                            if self.sorting else None,
@@ -706,7 +792,7 @@ class DataServer(ThreadingHTTPServer):
         if name not in self.detections:
             raise KeyError(f"no saved detection {name!r}; run it first")
         result = self.detections[name]
-        det = _det.ONLINE if _det.is_online(result) else _det.detector_of(result)
+        det = _det.ONLINE if _det.is_online(result) or result.get("external") else _det.detector_of(result)
         if det is None:
             raise KeyError(f"detector {name!r} is not registered")
         idx_raw = q.get("index", "0")
@@ -1123,6 +1209,15 @@ class _Handler(BaseHTTPRequestHandler):
     def _json(self, obj, status: int = 200) -> None:
         self._send(status, json.dumps(obj).encode("utf-8"))
 
+    def _csv(self, text: str, filename: str) -> None:
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _error(self, status: int, msg: str) -> None:
         self._json({"error": msg}, status)
 
@@ -1169,13 +1264,7 @@ class _Handler(BaseHTTPRequestHandler):
                     raise KeyError(f"no saved detection {name!r}")
                 res = self.server.detections[name]
                 if path.endswith(".csv"):
-                    body = _feat.to_csv(res, self.server.sections).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/csv; charset=utf-8")
-                    self.send_header("Content-Disposition", f'attachment; filename="{name}_events.csv"')
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self._csv(_feat.to_csv(res, self.server.sections), f"{name}_events.csv")
                 else:
                     tb = _feat.table(res, q.get("set", "all"))
                     for row in tb["rows"]:
@@ -1232,6 +1321,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(self.server.swr_scan(q.get("det", "swr_laminar")))
             elif path == "/api/swr/sessions":
                 self._json(self.server.swr_sessions())
+            elif path in ("/api/benchmark", "/api/benchmark.csv"):
+                self._require_data()
+                out = self.server.benchmark(q)
+                if path.endswith(".csv"):
+                    self._csv(_bench.to_csv(out), "algorithm_comparison.csv")
+                else:
+                    self._json(out)
             elif path == "/api/compare":
                 self._require_data()
                 self._json(self.server.compare(q))
@@ -1325,6 +1421,9 @@ class _Handler(BaseHTTPRequestHandler):
                 else:
                     self._json({"job": self.server.run_detection(body["name"], body.get("channel") or self.server.ts.names[0],
                                                                  body.get("params") or {}, body.get("tag"))})
+            elif path == "/api/labels":
+                self._require_data()
+                self._json(self.server.set_labels(body))
             elif path == "/api/pulses":
                 self._require_data()
                 self._json(self.server.set_pulse_merge(float(body.get("merge_ms", 0) or 0)))
