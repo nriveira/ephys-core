@@ -180,3 +180,37 @@ def test_viewer_endpoints_one_recording_and_all(tmp_path, monkeypatch):
         assert _post(port, "/api/labels", {"remove": True})["labels"] is None
     finally:
         srv.shutdown(); srv.server_close()
+
+
+def test_a_labelled_sample_estimates_what_labelling_everything_would_give():
+    # detector a: 40 detections on reviewed candidates (30 real), 300 nobody reviewed of which every fourth is real;
+    # detector b shares 100 of those and has 50 of its own, none real
+    real = lambda t: t < 30 or (100 <= t < 400 and t % 4 == 0)
+    seen = B.read_labels(io.StringIO("id,t,start,end,label\n" + "".join(f"{t},{t},{t},{t}.05,{'yes' if real(t) else 'no'}\n" for t in range(40))))
+    a = run(*[(t, t + 0.04, 1) for t in [*range(40), *range(100, 400)]], name="a")
+    b = run(*[(t + 0.02, t + 0.06, 1) for t in [*range(100, 200), *range(500, 550)]], name="b")
+    res = {"b": b, "a": a}
+    pool_a, rec_b, share = [], [], []
+    for seed in range(40):
+        smp = B.sample_unreviewed(res, seen, per_stratum=30, seed=seed)
+        assert [e["id"] for e in smp] == list(range(60)) and {e["stratum"]: e["stratum_size"] for e in smp} == {"b": 150, "a": 200}
+        text = "id,t,label\n" + "".join(f"{e['id']},{e['start']},{'yes' if real(int(e['start'])) else 'no'}\n" for e in smp)
+        ext = "id,start,end,stratum,stratum_size\n" + "".join(f"{e['id']},{e['start']},{e['end']},{e['stratum']},{e['stratum_size']}\n" for e in smp)
+        new = B.read_labels(io.StringIO(text), extents=io.StringIO(ext))
+        both = B.read_labels(io.StringIO(B.labels_csv(seen, new)))
+        assert len(both) == 100 and both.weight.sum() == pytest.approx(40 + 350)
+        s = B.score(a, both, 600.0)
+        pool_a.append(s["precision"]); share.append(s["represented_share"])
+        rec_b.append(B.score(b, both, 600.0)["recall"])
+    assert np.mean(pool_a) == pytest.approx((30 + 75) / 340, abs=0.02)      # labelled outright it would be 31 %, not the 75 % of the reviewed part
+    assert np.mean(rec_b) == pytest.approx(25 / (30 + 75), abs=0.03)
+    assert np.mean(share) == pytest.approx(1.0, abs=0.05)
+    assert B.score(a, seen, 600.0)["precision"] == 0.75 and B.score(a, seen, 600.0)["represented_share"] == pytest.approx(40 / 340)
+
+
+def test_a_half_finished_sample_is_weighted_by_what_is_labelled():
+    ext = "id,start,end,hb_start,stratum,stratum_size\n" + "".join(f"{i},{i},{i}.05,{i}.01,a,100\n" for i in range(10))
+    lab = B.read_labels(io.StringIO("id,t,label\n" + "".join(f"{i},{i}.02,{'yes' if i < 4 else ''}\n" for i in range(10))), extents=io.StringIO(ext))
+    assert list(lab.weight[:4]) == [25.0] * 4 and lab.end[0] == 0.05 and lab.onset[2] == pytest.approx(2.01)
+    s = B.score(run(*[(i, i + 0.04, 1) for i in range(100)]), lab, 100.0)
+    assert (s["tp"], s["fp"], s["represented_share"]) == (4, 0, 1.0)

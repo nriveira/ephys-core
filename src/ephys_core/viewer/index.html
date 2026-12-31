@@ -2560,7 +2560,7 @@ async function fetchBench() {
 }
 function renderBenchHead() {
   const l = S.labels, box = $('benchPick'); box.innerHTML = '';
-  $('benchLabels').textContent = l ? `Hand labels: ${l.source} (${l.yes} yes, ${l.no} no${l.unsure ? `, ${l.unsure} unsure` : ''}${l.unlabelled ? `, ${l.unlabelled} blank` : ''})` : 'No hand labels loaded for this recording.';
+  $('benchLabels').textContent = l ? `Hand labels: ${l.source} (${l.yes} yes, ${l.no} no${l.unsure ? `, ${l.unsure} unsure` : ''}${l.unlabelled ? `, ${l.unlabelled} blank` : ''}${l.sampled ? `; ${l.sampled} are a labelled sample, each counted for the unreviewed detections it stands for` : ''})` : 'No hand labels loaded for this recording.';
   $('benchForget').hidden = !l; $('benchLoad').textContent = l ? 'Replace…' : 'Load hand labels…';
   for (const n of benchSets()) {
     const lab = document.createElement('label'), cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = benchOn(n);
@@ -2593,7 +2593,7 @@ function renderBench() {
   }
   if (d && d.restricted) note.push('Only the time ranges chosen in the Events tab are counted.');
   if (scored) {
-    const low = d.rows.filter(r => r.reviewed_share != null && r.reviewed_share < 0.5);
+    const low = d.rows.filter(r => r.represented_share != null && r.represented_share < 0.5);
     if (low.length) note.push(`Less than half of the detections of ${low.map(r => benchLetter(r.name)).join(', ')} fall on a candidate you reviewed, so their “real ripples” figure describes only that part. The algorithms that proposed the candidates have an advantage in “ripples caught”.`);
   }
   $('benchNote').textContent = note.join('\n');
@@ -2615,7 +2615,7 @@ function renderBench() {
       benchCell(tr, r.label, [r.channel, p.low_hz != null ? `${p.low_hz}–${p.high_hz} Hz` : ''].filter(Boolean).join(' · '));
       benchCell(tr, String(r.n_events), `${fmt(r.per_min, 1)} / min`);
       if (scored) {
-        benchCell(tr, pct(r.reviewed_share), `${r.n_reviewed} of ${r.n_events}`, `if every detection you have not reviewed were false, real ripples would be ${pct(r.precision_floor)}`, r.reviewed_share != null && r.reviewed_share < 0.5 ? 'low' : '');
+        benchCell(tr, pct(r.reviewed_share), r.represented_share > r.reviewed_share + 0.005 ? `${r.n_reviewed} of ${r.n_events}, standing for ${pct(r.represented_share)}` : `${r.n_reviewed} of ${r.n_events}`, `if every detection you have not reviewed were false, real ripples would be ${pct(r.precision_floor)}`, r.represented_share != null && r.represented_share < 0.5 ? 'low' : '');
         benchCell(tr, pct(r.precision), `${r.tp} of ${r.tp + r.fp} · ${ci(r.precision_ci)}`);
         benchCell(tr, pct(r.recall), `${r.tp} of ${r.tp + r.fn} · ${ci(r.recall_ci)}`);
         benchCell(tr, fmt(r.f1, 2));
